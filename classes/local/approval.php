@@ -33,8 +33,8 @@ namespace local_credentium\local;
  * class reads the decision and keeps the tracking row and its issuance in step with it.
  *
  * It also owns the one rule that protects learners from a second credential: an expired
- * request can be restored in Credentium for 30 days under the same id, so until then it
- * must be followed, and must not be sent again.
+ * request can be restored in Credentium for 30 days under the same id, so until Credentium
+ * has confirmed that it was not, it must be followed, and must not be sent again.
  */
 class approval {
     /** @var string Approval state: nobody has decided yet. */
@@ -45,6 +45,11 @@ class approval {
     public const REJECTED = 'rejected';
     /** @var string Approval state: nobody decided before the deadline. Can be restored. */
     public const EXPIRED = 'expired';
+    /**
+     * @var string Approval state, ours only: Credentium still called it expired after the last
+     *             day on which it could be restored. Final.
+     */
+    public const CLOSED = 'closed';
 
     /** @var string Issuance status: the request waits for an approver. */
     public const ISSUANCE_AWAITING = 'awaitingapproval';
@@ -54,10 +59,9 @@ class approval {
     public const ISSUANCE_EXPIRED = 'approvalexpired';
 
     /**
-     * @var int How long after its deadline an expired request is still followed, in seconds.
+     * @var int How long after its deadline an expired request can be restored, in seconds.
      *
-     * Credentium restores one for 30 days. The extra day covers a restore in the last
-     * hours of that period, which the next status checks would otherwise miss.
+     * Credentium allows 30 days; the extra day keeps clear of the last hours of that period.
      */
     private const RESTORE_WINDOW = 31 * DAYSECS;
 
@@ -67,6 +71,7 @@ class approval {
         self::APPROVED => 'issued',
         self::REJECTED => self::ISSUANCE_REJECTED,
         self::EXPIRED => self::ISSUANCE_EXPIRED,
+        self::CLOSED => self::ISSUANCE_EXPIRED,
     ];
 
     /**
@@ -80,8 +85,9 @@ class approval {
             return null;
         }
         $state = $raw->state ?? null;
+        $known = [self::PENDING, self::APPROVED, self::REJECTED, self::EXPIRED];
         $expires = is_string($raw->expiresAt ?? null) ? strtotime($raw->expiresAt) : false;
-        if (!is_string($state) || !isset(self::ISSUANCE_STATUS[$state]) || $expires === false) {
+        if (!in_array($state, $known, true) || $expires === false) {
             return null;
         }
         return (object) ['state' => $state, 'expires' => $expires];
@@ -90,16 +96,15 @@ class approval {
     /**
      * Condition for tracking rows whose approval can still change.
      *
+     * The clock alone never ends that: while cron was down or the plugin switched off, an
+     * expired request may have been restored and issued.
+     *
      * @return array [string $sql, array $params]
      */
     public static function open_sql(): array {
         return [
-            '(approvalstate = :approvalpending OR (approvalstate = :approvalexpired AND approvalexpires > :approvallimit))',
-            [
-                'approvalpending' => self::PENDING,
-                'approvalexpired' => self::EXPIRED,
-                'approvallimit' => time() - self::RESTORE_WINDOW,
-            ],
+            '(approvalstate = :approvalpending OR approvalstate = :approvalexpired)',
+            ['approvalpending' => self::PENDING, 'approvalexpired' => self::EXPIRED],
         ];
     }
 
@@ -118,28 +123,53 @@ class approval {
     /**
      * Until when an expired request can be restored in Credentium.
      *
+     * A time in the past means that it probably cannot be any more, but that Credentium has
+     * not confirmed this yet: the next status check will.
+     *
      * @param \stdClass $issuance Issuance record.
-     * @return int|null Timestamp, or null when it cannot be restored (any more).
+     * @return int|null Timestamp, or null when the issuance did not expire or is settled.
      */
     public static function restorable_until(\stdClass $issuance): ?int {
-        $deadline = self::expired_deadline($issuance);
-        if ($deadline === null || $deadline + self::RESTORE_WINDOW <= time()) {
+        global $DB;
+        if ($issuance->status !== self::ISSUANCE_EXPIRED) {
             return null;
         }
-        return $deadline + self::RESTORE_WINDOW;
+        // The row disappears only once it was settled, see claimable::forget_refused().
+        $deadline = $DB->get_field(claimable::TABLE, 'approvalexpires', [
+            'userid' => $issuance->userid,
+            'credentialkey' => $issuance->credentialid,
+            'approvalstate' => self::EXPIRED,
+        ]);
+        return $deadline === false ? null : (int) $deadline + self::RESTORE_WINDOW;
     }
 
     /**
      * Whether an administrator may send this issuance to Credentium (again).
      *
+     * Not while the learner has another request for the same course that is under way, led to
+     * a credential, or was rejected: that one is the one to act on.
+     *
      * @param \stdClass $issuance Issuance record.
      * @return bool
      */
     public static function may_resend(\stdClass $issuance): bool {
-        if ($issuance->status === self::ISSUANCE_EXPIRED) {
-            return self::restorable_until($issuance) === null;
+        global $DB;
+        if (in_array($issuance->status, ['issued', self::ISSUANCE_AWAITING], true) || self::restorable_until($issuance) !== null) {
+            return false;
         }
-        return in_array($issuance->status, ['pending', 'retrying', 'failed', self::ISSUANCE_REJECTED], true);
+        $others = $DB->get_records_select(
+            'local_credentium_issuances',
+            'userid = :userid AND courseid = :courseid AND id <> :id',
+            ['userid' => $issuance->userid, 'courseid' => $issuance->courseid, 'id' => $issuance->id],
+            '',
+            'id, userid, credentialid, status'
+        );
+        foreach ($others as $other) {
+            if (self::blocks_new_request($other)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -152,7 +182,7 @@ class approval {
      */
     public static function blocks_new_request(\stdClass $issuance): bool {
         if ($issuance->status === self::ISSUANCE_EXPIRED) {
-            return self::expired_deadline($issuance) === null || self::restorable_until($issuance) !== null;
+            return self::restorable_until($issuance) !== null;
         }
         return $issuance->status !== 'failed';
     }
@@ -175,6 +205,9 @@ class approval {
      * the issuance moves, and its event fires, once. An unchanged approval, which is
      * nearly every check, costs no query at all.
      *
+     * Short of an approval, this also settles the status of the credential itself, in the
+     * same write: "processing" while a decision is open, "failed" when there will be none.
+     *
      * @param \stdClass $row Tracking row; brought up to date for the caller.
      * @param \stdClass|null $approval Value of {@see self::from_api()}.
      * @return bool False when the answer is out of date or another process is storing
@@ -182,7 +215,13 @@ class approval {
      */
     public static function apply(\stdClass $row, ?\stdClass $approval): bool {
         global $DB;
-        if ($approval === null || self::is_stored($row, $approval)) {
+        if ($approval === null) {
+            return true;
+        }
+        if ($approval->state === self::EXPIRED && $approval->expires + self::RESTORE_WINDOW <= time()) {
+            $approval = (object) ['state' => self::CLOSED, 'expires' => $approval->expires];
+        }
+        if (self::is_stored($row, $approval)) {
             return true;
         }
 
@@ -193,11 +232,7 @@ class approval {
         }
         try {
             $current = $DB->get_record(claimable::TABLE, ['id' => $row->id]);
-            if (!$current) {
-                return false;
-            }
-            $final = [self::APPROVED, self::REJECTED];
-            if (in_array($current->approvalstate, $final, true) && !in_array($approval->state, $final, true)) {
+            if (!$current || self::is_outdated($current, $approval)) {
                 return false;
             }
 
@@ -205,9 +240,13 @@ class approval {
             // tracking row unchanged and does the rest.
             self::update_issuance($current, $approval->state);
 
-            if ($current->approvalstate === self::EXPIRED && $approval->state !== self::EXPIRED) {
-                // Restored. "Failed" outranks every other status, so it has to be lifted
-                // explicitly before the request can progress again.
+            if ($approval->state === self::PENDING) {
+                $current->remotestatus = claimable::STATUS_PROCESSING;
+            } else if ($approval->state !== self::APPROVED) {
+                $current->remotestatus = claimable::STATUS_FAILED;
+            } else if ($current->approvalstate !== self::APPROVED && $current->remotestatus === claimable::STATUS_FAILED) {
+                // Restored and approved since the last check. "Failed" outranks every other
+                // status, so it has to be lifted before the credential can progress.
                 $current->remotestatus = claimable::STATUS_PROCESSING;
             }
             $current->approvalstate = $approval->state;
@@ -243,6 +282,24 @@ class approval {
     }
 
     /**
+     * Whether an answer is older than what a tracking row already holds.
+     *
+     * @param \stdClass $current Tracking row, freshly read.
+     * @param \stdClass $approval The approval to store.
+     * @return bool
+     */
+    private static function is_outdated(\stdClass $current, \stdClass $approval): bool {
+        $decisions = [self::APPROVED, self::REJECTED];
+        if (in_array($current->approvalstate, $decisions, true)) {
+            return !in_array($approval->state, $decisions, true);
+        }
+        // Restoring a request moves its deadline into the future. Once that has passed too,
+        // the answer is taken at its word, so a row can never get stuck here.
+        return in_array($approval->state, [self::EXPIRED, self::CLOSED], true)
+            && (int) $current->approvalexpires > max($approval->expires, time());
+    }
+
+    /**
      * Move the issuance behind a tracking row to the status its approval leads to.
      *
      * @param \stdClass $row Tracking row.
@@ -262,10 +319,13 @@ class approval {
             return;
         }
 
-        $refused = in_array($state, [self::REJECTED, self::EXPIRED], true);
+        $errorcodes = [
+            self::ISSUANCE_REJECTED => 'approval-rejected',
+            self::ISSUANCE_EXPIRED => 'approval-expired',
+        ];
         $issuance->status = $status;
         $issuance->timeissued = $state === self::APPROVED ? time() : null;
-        $issuance->errorcode = $refused ? 'approval-' . $state : null;
+        $issuance->errorcode = $errorcodes[$status] ?? null;
         $issuance->errormessage = null;
         $issuance->timemodified = time();
         $DB->update_record('local_credentium_issuances', $issuance);
@@ -276,7 +336,7 @@ class approval {
         }
         if ($state === self::APPROVED) {
             \local_credentium\event\credential_issued::create_from_issuance($issuance, $context)->trigger();
-        } else if ($refused) {
+        } else if ($issuance->errorcode !== null) {
             \local_credentium\event\credential_failed::create_from_issuance(
                 $issuance,
                 $context,
@@ -285,23 +345,5 @@ class approval {
                     : 'Not approved in Credentium before the deadline'
             )->trigger();
         }
-    }
-
-    /**
-     * The approval deadline of an expired issuance.
-     *
-     * @param \stdClass $issuance Issuance record.
-     * @return int|null Null when it did not expire, or its tracking row is gone.
-     */
-    private static function expired_deadline(\stdClass $issuance): ?int {
-        global $DB;
-        if ($issuance->status !== self::ISSUANCE_EXPIRED) {
-            return null;
-        }
-        $deadline = $DB->get_field(claimable::TABLE, 'approvalexpires', [
-            'userid' => $issuance->userid,
-            'credentialkey' => $issuance->credentialid,
-        ]);
-        return $deadline ? (int) $deadline : null;
     }
 }

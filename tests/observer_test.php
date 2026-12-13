@@ -162,11 +162,11 @@ final class observer_test extends \advanced_testcase {
      * request can still lead to one.
      *
      * @param string $status Status of the earlier issuance.
-     * @param int $daysago Days since its approval deadline.
+     * @param string $state Approval state of its request.
      * @param bool $expected Whether a new request is expected.
      * @dataProvider earlier_issuance_provider
      */
-    public function test_completing_again_respects_the_earlier_request(string $status, int $daysago, bool $expected): void {
+    public function test_completing_again_respects_the_earlier_request(string $status, string $state, bool $expected): void {
         global $DB;
         $this->resetAfterTest();
         set_config('enabled', 1, 'local_credentium');
@@ -193,7 +193,7 @@ final class observer_test extends \advanced_testcase {
             'rq-1',
             $id,
             (int) $course->id,
-            (object) ['state' => 'expired', 'expires' => time() - $daysago * DAYSECS]
+            (object) ['state' => $state, 'expires' => time() - 40 * DAYSECS]
         );
 
         \core\event\course_completed::create([
@@ -217,12 +217,12 @@ final class observer_test extends \advanced_testcase {
      */
     public static function earlier_issuance_provider(): array {
         return [
-            'issued' => ['issued', 0, false],
-            'failed' => ['failed', 0, true],
-            'waiting for approval' => ['awaitingapproval', 0, false],
-            'rejected' => ['approvalrejected', 60, false],
-            'expired, can be restored' => ['approvalexpired', 10, false],
-            'expired for good' => ['approvalexpired', 40, true],
+            'issued' => ['issued', 'approved', false],
+            'failed' => ['failed', 'approved', true],
+            'waiting for approval' => ['awaitingapproval', 'pending', false],
+            'rejected' => ['approvalrejected', 'rejected', false],
+            'expired, may have been restored' => ['approvalexpired', 'expired', false],
+            'expired for good' => ['approvalexpired', 'closed', true],
         ];
     }
 }

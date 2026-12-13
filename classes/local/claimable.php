@@ -221,8 +221,13 @@ class claimable {
      */
     private static function visible_sql(): array {
         return [
-            '(remotestatus <> :failed OR approvalstate = :rejected OR approvalstate = :expired)',
-            ['failed' => self::STATUS_FAILED, 'rejected' => approval::REJECTED, 'expired' => approval::EXPIRED],
+            '(remotestatus <> :failed OR approvalstate = :rejected OR approvalstate = :expired OR approvalstate = :closed)',
+            [
+                'failed' => self::STATUS_FAILED,
+                'rejected' => approval::REJECTED,
+                'expired' => approval::EXPIRED,
+                'closed' => approval::CLOSED,
+            ],
         ];
     }
 
@@ -238,7 +243,9 @@ class claimable {
             if ($state === approval::REJECTED) {
                 return approval::ISSUANCE_REJECTED;
             }
-            return $state === approval::EXPIRED ? approval::ISSUANCE_EXPIRED : self::STATUS_FAILED;
+            return in_array($state, [approval::EXPIRED, approval::CLOSED], true)
+                ? approval::ISSUANCE_EXPIRED
+                : self::STATUS_FAILED;
         }
         if ($row->remotestatus === self::STATUS_PROCESSING && $state === approval::PENDING) {
             return approval::ISSUANCE_AWAITING;
@@ -263,7 +270,7 @@ class claimable {
      * Condition for rows whose remote status can still change.
      *
      * Claimed and failed are final, with one exception: a request whose approval expired
-     * counts as failed, yet can be restored in Credentium for a while.
+     * counts as failed, yet stays open until Credentium can no longer restore it.
      *
      * @param bool $approvalsonly Only rows that depend on an approval.
      * @return array [string $sql, array $params]
@@ -352,33 +359,31 @@ class claimable {
     }
 
     /**
-     * Forget requests of an issuance that were not approved, once it was sent again.
+     * Forget a learner's requests that were not approved, once another one replaced them.
      *
-     * The learner would otherwise see the same course twice: refused, and waiting.
+     * The learner would otherwise see the same course twice: refused, and waiting. Only
+     * settled requests go: one that can still be restored has to be followed.
      *
-     * @param int $issuanceid Source issuance.
+     * @param int $userid User id.
+     * @param int $courseid Course the requests were for.
      * @param string $currentkey The issueRequestId that replaced them.
      * @return void
      */
-    public static function forget_refused(int $issuanceid, string $currentkey): void {
+    public static function forget_refused(int $userid, int $courseid, string $currentkey): void {
         global $DB;
-        $rows = $DB->get_records_select(
+        $DB->delete_records_select(
             self::TABLE,
-            'issuanceid = :issuanceid AND credentialkey <> :current
-                AND (approvalstate = :rejected OR approvalstate = :expired)',
+            'userid = :userid AND courseid = :courseid AND credentialkey <> :current
+                AND (approvalstate = :rejected OR approvalstate = :closed)',
             [
-                'issuanceid' => $issuanceid,
+                'userid' => $userid,
+                'courseid' => $courseid,
                 'current' => $currentkey,
                 'rejected' => approval::REJECTED,
-                'expired' => approval::EXPIRED,
-            ],
-            '',
-            'id, userid'
+                'closed' => approval::CLOSED,
+            ]
         );
-        foreach ($rows as $row) {
-            $DB->delete_records(self::TABLE, ['id' => $row->id]);
-            self::purge_cache((int) $row->userid);
-        }
+        self::purge_cache($userid);
     }
 
     /**
@@ -389,8 +394,11 @@ class claimable {
      * @return bool As {@see self::apply_remote_status()}.
      */
     public static function apply_snapshot(\stdClass $row, \stdClass $snapshot): bool {
-        if (!approval::apply($row, $snapshot->approval ?? null)) {
-            // Out of date, or being stored by another process right now.
+        $approval = $snapshot->approval ?? null;
+        $applied = approval::apply($row, $approval);
+        if (!$applied || ($approval !== null && $approval->state !== approval::APPROVED)) {
+            // Either the answer is out of date, or the approval settled the status as well.
+            // Writing "failed" from here could bury a request restored in the meantime.
             self::mark_checked([(int) $row->id]);
             return false;
         }

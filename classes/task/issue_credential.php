@@ -367,7 +367,7 @@ class issue_credential extends \core\task\adhoc_task {
         $issuance->errormessage = null;
         $DB->update_record('local_credentium_issuances', $issuance);
 
-        claimable::forget_refused((int) $issuance->id, $issuance->credentialid);
+        claimable::forget_refused((int) $user->id, (int) $course->id, $issuance->credentialid);
 
         if ($waits) {
             // Tracked from this moment, so the learner and the report see the deadline

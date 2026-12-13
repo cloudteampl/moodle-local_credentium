@@ -18,11 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Learners are told that their credential is waiting for approval, and get the
     usual "ready to claim" notification after it was approved. If it was not
     approved, *My credentials* says "Not issued. Contact your teacher."
-  - An expired request can be restored in Credentium® for 30 days. Until then the
-    plugin keeps following it and does not let it be sent again, so a learner
-    cannot end up with two credentials. Completing the course again does not send
-    a new request while an earlier one is waiting, rejected or restorable.
+  - An expired request can be restored in Credentium® for 30 days. The plugin keeps
+    following it, and does not let it be sent again, until Credentium® has confirmed
+    after that time that it was not restored, so a learner cannot end up with two
+    credentials. Completing the course again does not send a new request while an
+    earlier one is waiting, rejected or restorable, and the cleanup of old records
+    leaves such requests alone.
   - A rejected request can be sent again only by hand, after a confirmation.
+  - **Retry** is no longer offered on an old record when the learner has a newer
+    request for the same course that is under way or led to a credential.
   - Decisions reach the report even when claim status checks and reminders are
     switched off.
 

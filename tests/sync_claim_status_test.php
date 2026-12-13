@@ -352,14 +352,13 @@ final class sync_claim_status_test extends \advanced_testcase {
     }
 
     public function test_a_request_is_no_longer_polled_once_nothing_can_change(): void {
-        global $DB;
         set_config('enabled', 1, 'local_credentium');
         set_config('claimenabled', 1, 'local_credentium');
         $this->waiting_issuance();
         $this->run_task($this->make_task([], ['rq-1' => 'failed'], [], ['rq-1' => ['expired', -1]]));
         $this->assertCount(1, claimable::get_pollable());
 
-        $DB->set_field(claimable::TABLE, 'approvalexpires', time() - 32 * DAYSECS, ['credentialkey' => 'rq-1']);
+        $this->run_task($this->make_task([], ['rq-1' => 'failed'], [], ['rq-1' => ['expired', -32]]));
         $this->assertCount(0, claimable::get_pollable(), 'It can no longer be restored.');
 
         $this->waiting_issuance('rq-2');
@@ -412,7 +411,7 @@ final class sync_claim_status_test extends \advanced_testcase {
     }
 
     /**
-     * Create an issuance whose request waits for approval.
+     * Create an issuance whose request waits for approval, its deadline just passed.
      *
      * @param string $key Credentium issueRequestId.
      * @return \stdClass
@@ -437,7 +436,7 @@ final class sync_claim_status_test extends \advanced_testcase {
             $key,
             $issuance->id,
             (int) $course->id,
-            (object) ['state' => approval::PENDING, 'expires' => time() + DAYSECS]
+            (object) ['state' => approval::PENDING, 'expires' => time() - 60]
         );
         return $issuance;
     }

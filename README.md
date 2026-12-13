@@ -48,7 +48,7 @@ This plugin is **free and open source**, but it requires an active **paid subscr
 For organisations that require another person to approve credentials requested through the API (an add-on in Credentium®). Without it, nothing here applies.
 - **Honest Status**: The report shows *Awaiting approval* with its deadline, *Rejected* and *Expired without a decision*; a credential counts as *Issued* only once it was approved
 - **Decided in Credentium®**: Approvers decide in the Credentium® issuer panel. Moodle only shows the outcome, after the next status check
-- **No Second Credential**: A request that is waiting, or expired less than 30 days ago (it can still be restored in Credentium®), cannot be sent again. A rejected one can, by hand and after a confirmation
+- **No Second Credential**: A request that is waiting, or that expired and can still be restored in Credentium® (for 30 days), cannot be sent again. A rejected one can, by hand and after a confirmation
 - **Learners Stay Informed**: They are told that the credential is waiting, and notified when it is ready to claim
 
 ### GDPR Compliance
@@ -371,7 +371,7 @@ When **category mode** is enabled:
 2. **Clean Up Old Issuance Records** (`cleanup_old_issuances`):
    - Runs daily at 2:00 AM (server time)
    - Deletes records older than configured retention period
-   - Deletes records regardless of status, except those still waiting for approval
+   - Deletes records regardless of status, except those whose approval is not settled yet
    - Logs deletion count for audit trail
 
 ## Security

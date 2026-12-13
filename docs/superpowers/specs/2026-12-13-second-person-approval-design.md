@@ -53,8 +53,12 @@ legacy `/credential/issue` (same scope, same payload, same server-side effect).
 never re-submits a request that is waiting, was rejected, or can still be restored.
 
 **Tracking.** `local_credentium_claims` stores the approval state and deadline. The status
-sync keeps polling an expired request until 30 days after its deadline, plus one day of
-margin, and follows it back to waiting when it is restored. This also runs when the claim
+sync keeps polling an expired request and follows it back to waiting when it is restored.
+It stops only when Credentium still answers "expired" 30 days after the deadline plus one
+day of margin; the row is then `closed`. The clock alone does not close it: while cron was
+down the request may have been restored and issued. Sending again and cleaning up old
+records wait for the same confirmation. An "expired" answer older than a restore is
+recognised by its earlier deadline and ignored. This also runs when the claim
 feature is switched off (without learner reminders), because the admin report depends on it.
 
 **Rate limit.** Counted from the time a request was submitted, not issued: otherwise

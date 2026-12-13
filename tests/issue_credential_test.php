@@ -193,6 +193,28 @@ final class issue_credential_test extends \advanced_testcase {
         $this->assertSame(['rq-2'], array_values(array_column($rows, 'credentialkey')));
     }
 
+    public function test_a_new_request_replaces_the_settled_one_of_an_earlier_completion(): void {
+        global $DB;
+        $first = $this->issuance();
+        \curl::mock_response($this->waiting_answer('rq-1'));
+        $this->run_task($first);
+        // Two months later.
+        $deadline = time() - 40 * DAYSECS;
+        $DB->set_field(claimable::TABLE, 'approvalexpires', $deadline, ['credentialkey' => 'rq-1']);
+        $rows = claimable::list_for_user((int) $this->user->id);
+        claimable::apply_snapshot(reset($rows), (object) [
+            'status' => 'failed',
+            'approval' => (object) ['state' => approval::EXPIRED, 'expires' => $deadline],
+        ]);
+
+        // The learner completes the course again: another issuance, another request.
+        \curl::mock_response($this->waiting_answer('rq-2'));
+        $this->run_task($this->issuance());
+
+        $rows = claimable::list_for_user((int) $this->user->id);
+        $this->assertSame(['rq-2'], array_values(array_column($rows, 'credentialkey')));
+    }
+
     public function test_the_rate_limit_counts_requests_not_approvals(): void {
         $this->limit_category(2);
         // Submitted yesterday, approved a moment ago: not a reason to hold anything back.

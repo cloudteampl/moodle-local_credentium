@@ -375,10 +375,10 @@ if (!empty($approvalcounts[approval::ISSUANCE_AWAITING])) {
         }
         $restorable = approval::restorable_until($record);
         if ($restorable !== null) {
-            $statuscell .= html_writer::div(
-                get_string('resendafter', 'local_credentium', userdate($restorable, get_string('strftimedate', 'langconfig'))),
-                'small text-muted'
-            );
+            $restoretext = $restorable > time()
+                ? get_string('resendafter', 'local_credentium', userdate($restorable, get_string('strftimedate', 'langconfig')))
+                : get_string('resendaftercheck', 'local_credentium');
+            $statuscell .= html_writer::div($restoretext, 'small text-muted');
         }
         $row[] = $statuscell;
 
