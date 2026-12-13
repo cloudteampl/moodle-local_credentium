@@ -310,5 +310,31 @@ function xmldb_local_credentium_upgrade($oldversion) {
         upgrade_plugin_savepoint(true, 2026072501, 'local', 'credentium');
     }
 
+    if ($oldversion < 2026121300) {
+        // Version 3.3.0: second-person approval in Credentium.
+        $table = new xmldb_table('local_credentium_claims');
+        $field = new xmldb_field('approvalstate', XMLDB_TYPE_CHAR, '20', null, null, null, null, 'remotestatus');
+        if (!$dbman->field_exists($table, $field)) {
+            $dbman->add_field($table, $field);
+        }
+        $field = new xmldb_field('approvalexpires', XMLDB_TYPE_INTEGER, '10', null, null, null, null, 'approvalstate');
+        if (!$dbman->field_exists($table, $field)) {
+            $dbman->add_field($table, $field);
+        }
+
+        // The rate limit counts requests by this time. Until now a request was recorded
+        // as issued the moment it was accepted, so the two times are the same.
+        $table = new xmldb_table('local_credentium_issuances');
+        $field = new xmldb_field('timesubmitted', XMLDB_TYPE_INTEGER, '10', null, null, null, null, 'timecompleted');
+        if (!$dbman->field_exists($table, $field)) {
+            $dbman->add_field($table, $field);
+        }
+        $DB->execute(
+            'UPDATE {local_credentium_issuances} SET timesubmitted = timeissued WHERE timesubmitted IS NULL'
+        );
+
+        upgrade_plugin_savepoint(true, 2026121300, 'local', 'credentium');
+    }
+
     return true;
 }
