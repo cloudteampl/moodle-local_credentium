@@ -196,8 +196,8 @@ class approval {
             if (!$current) {
                 return false;
             }
-            $decided = in_array($current->approvalstate, [self::APPROVED, self::REJECTED], true);
-            if ($decided && $current->approvalstate !== $approval->state) {
+            $final = [self::APPROVED, self::REJECTED];
+            if (in_array($current->approvalstate, $final, true) && !in_array($approval->state, $final, true)) {
                 return false;
             }
 

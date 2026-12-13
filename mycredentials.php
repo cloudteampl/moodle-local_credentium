@@ -25,6 +25,7 @@
 require_once(__DIR__ . '/../../config.php');
 require_once(__DIR__ . '/lib.php');
 
+use local_credentium\local\approval;
 use local_credentium\local\claimable;
 use local_credentium\local\status_refresher;
 
@@ -97,7 +98,15 @@ if (empty($rows)) {
             }
         }
 
-        $statuslabel = get_string('claimstatus_' . $row->remotestatus, 'local_credentium');
+        $status = claimable::display_status($row);
+        if ($status === approval::ISSUANCE_AWAITING) {
+            $statuslabel = get_string('status_awaitingapproval', 'local_credentium');
+        } else if (in_array($status, [approval::ISSUANCE_REJECTED, approval::ISSUANCE_EXPIRED], true)) {
+            // Why it was not approved is between the organisation and its approvers.
+            $statuslabel = get_string('mycredentials_notissued', 'local_credentium');
+        } else {
+            $statuslabel = get_string('claimstatus_' . $status, 'local_credentium');
+        }
 
         // Issued and claimed rows both act through claim.php, which mints the URL from
         // the API at click time and redirects to it — the URL (a single-use secret for

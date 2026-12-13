@@ -24,15 +24,16 @@
 
 namespace local_credentium\api;
 
+use local_credentium\local\approval;
+
 defined('MOODLE_INTERNAL') || die();
 
 require_once($CFG->libdir . '/filelib.php');
 
 /**
- * HTTP client for the legacy Credentium issue API surface.
+ * HTTP client for requesting credentials and for credential templates.
  *
- * Issues credentials and fetches/caches credential templates. The claim
- * feature's v2 surface (status polls, claim links) lives in {@see claim_client}.
+ * Status polls and claim links live in {@see claim_client}.
  */
 class client {
     /** @var string|null Base API URL. */
@@ -110,7 +111,7 @@ class client {
      * @param \stdClass $user Recipient (email, firstname, lastname, and the configured identifier are sent).
      * @param \stdClass $course Course the credential is for (not transmitted).
      * @param array $additionaldata Optional extras; 'grade' is sent when present.
-     * @return \stdClass Normalised response carrying a credential_id property.
+     * @return \stdClass {credential_id: the issueRequestId, approval: see {@see approval::from_api()}}
      */
     public function issue_credential($templateid, $user, $course, $additionaldata = []) {
         $data = self::build_issue_payload(
@@ -121,18 +122,14 @@ class client {
         );
 
         try {
-            $response = $this->request('POST', '/credential/issue', [], $data);
-            $result = new \stdClass();
-            if (is_string($response)) {
-                $result->credential_id = $response;
-            } else if (isset($response->id)) {
-                $result->credential_id = $response->id;
-            } else if (!isset($response->credential_id)) {
-                throw new \moodle_exception('invalidresponse', 'local_credentium', '', null, $response);
-            } else {
-                $result = $response;
+            $response = $this->request('POST', '/credential-issue-requests', [], $data);
+            if (!is_object($response) || empty($response->issueRequestId)) {
+                throw new \moodle_exception('invalidresponse', 'local_credentium', '', null, json_encode($response));
             }
-            return $result;
+            return (object) [
+                'credential_id' => (string) $response->issueRequestId,
+                'approval' => approval::from_api($response->approval ?? null),
+            ];
         } catch (\Exception $e) {
             throw new \moodle_exception('issuancefailed', 'local_credentium', '', $e->getMessage(), $e);
         }
@@ -199,30 +196,16 @@ class client {
             'Accept: application/json',
         ];
 
-        // Create a fresh curl instance for each request to avoid state issues.
-        $curl = new \curl(['debug' => false]);
-
-        $options = [
-            'CURLOPT_RETURNTRANSFER' => true,
-            'CURLOPT_HTTPHEADER' => $headers,
-            'CURLOPT_TIMEOUT' => 30,
-        ];
-
         // Log API request without sensitive data.
         require_once(__DIR__ . '/../../lib.php');
         local_credentium_log("API Request: $method " . parse_url($url, PHP_URL_PATH));
 
-        // Use appropriate method based on request type.
-        if ($method === 'POST') {
-            $curl->setopt($options);
-            $postdata = json_encode($data);
-            $responsebody = $curl->post($url, $postdata);
-        } else {
-            $curl->setopt($options);
-            $responsebody = $curl->get($url);
-        }
-        $info = $curl->get_info();
-        $httpcode = $info['http_code'];
+        [$httpcode, $responsebody, $info] = $this->raw_request(
+            $method,
+            $url,
+            $headers,
+            $method === 'POST' ? json_encode($data) : null
+        );
 
         if ($httpcode >= 200 && $httpcode < 300) {
             if (empty($responsebody)) {
@@ -269,11 +252,35 @@ class client {
                         // Generic validation error.
                         $errormessage = "Validation error: " . json_encode($decoded->errors);
                     }
+                } else if (isset($decoded->error) && is_string($decoded->error)) {
+                    $errormessage = $decoded->error;
                 }
             }
 
             throw new \moodle_exception('apierror', 'local_credentium', '', $errormessage, $debuginfo);
         }
+    }
+
+    /**
+     * Perform the raw HTTP call. Overridden in unit tests to avoid the network.
+     *
+     * @param string $method HTTP method (GET or POST).
+     * @param string $url Fully-qualified URL.
+     * @param string[] $headers Request headers.
+     * @param string|null $body Raw request body.
+     * @return array [int http_code, string|false response_body, array curl_info]
+     */
+    protected function raw_request(string $method, string $url, array $headers, ?string $body): array {
+        // A fresh curl instance for each request avoids state leaking between them.
+        $curl = new \curl(['debug' => false]);
+        $curl->setopt([
+            'CURLOPT_RETURNTRANSFER' => true,
+            'CURLOPT_HTTPHEADER' => $headers,
+            'CURLOPT_TIMEOUT' => 30,
+        ]);
+        $responsebody = $method === 'POST' ? $curl->post($url, $body) : $curl->get($url);
+        $info = $curl->get_info();
+        return [(int) ($info['http_code'] ?? 0), $responsebody, $info];
     }
 
     /**

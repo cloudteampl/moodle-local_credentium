@@ -101,6 +101,25 @@ final class claim_client_test extends \advanced_testcase {
         $this->assertSame('claimed', $map['b']->status);
     }
 
+    public function test_status_batch_reads_the_approval_when_there_is_one(): void {
+        $client = $this->make_client();
+        $client->handler = fn() => [200, json_encode(['results' => [
+            ['issueRequestId' => 'a', 'status' => 'failed', 'approval' => [
+                'state' => 'expired',
+                'requestedAt' => '2026-12-04T10:00:00Z',
+                'expiresAt' => '2026-12-18T09:00:00Z',
+                'decidedAt' => null,
+            ]],
+            ['issueRequestId' => 'b', 'status' => 'issued'],
+        ]]), []];
+
+        $map = $client->get_status_batch(['a', 'b']);
+
+        $this->assertSame('expired', $map['a']->approval->state);
+        $this->assertSame(gmmktime(9, 0, 0, 12, 18, 2026), $map['a']->approval->expires);
+        $this->assertNull($map['b']->approval);
+    }
+
     public function test_status_batch_splits_over_500_ids(): void {
         $client = $this->make_client();
         $client->handler = function ($method, $url, $body) {
