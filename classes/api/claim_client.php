@@ -26,6 +26,7 @@ namespace local_credentium\api;
 
 use local_credentium\local\approval;
 use local_credentium\local\claim_config;
+use local_credentium\local\claimable;
 
 /**
  * Thin HTTP client for the Credentium issuer API (v2 surface).
@@ -119,6 +120,9 @@ class claim_client {
     /** @var string[] Identifiers from the last batch whose chunk never got an answer. */
     private $lastunanswered = [];
 
+    /** @var int Seconds to wait for an answer while a learner waits for the page. */
+    private const PROBE_TIMEOUT = 8;
+
     /**
      * Constructor.
      *
@@ -144,14 +148,32 @@ class claim_client {
     }
 
     /**
-     * Build a client for credentials issued in a given course (honours category mode).
+     * Build a client with the credentials that a tracked credential was requested with.
      *
-     * @param int|null $courseid Course id, or null for the site-wide credentials.
-     * @return self
+     * Where those were not recorded, Credentium is asked which of them it is.
+     *
+     * @param \stdClass $row Tracking row.
+     * @return self Client; unconfigured when no credentials are set up.
      */
-    public static function for_course(?int $courseid = null): self {
-        $config = claim_config::for_course($courseid);
-        return new self($config->apiurl ?? null, $config->apikey ?? null);
+    public static function for_row(\stdClass $row): self {
+        $candidates = claim_config::candidates($row);
+        while (count($candidates) > 1) {
+            $categoryid = array_key_first($candidates);
+            $client = new self($candidates[$categoryid]->apiurl, $candidates[$categoryid]->apikey);
+            $client->set_max_attempts(1);
+            $client->set_timeout(self::PROBE_TIMEOUT);
+            if (isset($client->get_status_batch([$row->credentialkey])[$row->credentialkey])) {
+                claimable::remember_key($row, $categoryid);
+                $candidates = [$candidates[$categoryid]];
+            } else if ($client->get_last_unanswered_ids() && !$client->last_error_was_auth()) {
+                // No answer says nothing about whose it is. These are the likeliest.
+                $candidates = [$candidates[$categoryid]];
+            } else {
+                unset($candidates[$categoryid]);
+            }
+        }
+        $config = array_values($candidates)[0] ?? null;
+        return new self($config->apiurl ?? '', $config->apikey ?? '');
     }
 
     /**

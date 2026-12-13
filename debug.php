@@ -24,8 +24,10 @@
 
 require_once(__DIR__ . '/../../config.php');
 require_once($CFG->libdir . '/adminlib.php');
+require_once(__DIR__ . '/lib.php');
 
 use local_credentium\local\approval;
+use local_credentium\task\issue_credential;
 
 $id = required_param('id', PARAM_INT);
 
@@ -43,14 +45,6 @@ echo $OUTPUT->header();
 $issuance = $DB->get_record('local_credentium_issuances', ['id' => $id]);
 if (!$issuance) {
     echo $OUTPUT->notification('Issuance record not found for ID: ' . (int)$id, 'error');
-
-    // Show all issuance records for debugging.
-    $allissuances = $DB->get_records('local_credentium_issuances', null, 'id ASC', 'id, userid, courseid, status', 0, 10);
-    echo html_writer::tag('p', 'Available issuance records:');
-    foreach ($allissuances as $iss) {
-        echo html_writer::tag('p', "ID: {$iss->id}, User: {$iss->userid}, Course: {$iss->courseid}, Status: {$iss->status}");
-    }
-
     echo $OUTPUT->footer();
     die();
 }
@@ -72,9 +66,9 @@ echo html_writer::tag('h3', 'Issuance Details');
 $table = new html_table();
 $table->data = [
     ['ID', $issuance->id],
-    ['User', fullname($user) . ' (ID: ' . $user->id . ')'],
-    ['Course', $course->fullname . ' (ID: ' . $course->id . ')'],
-    ['Template ID', $issuance->templateid],
+    ['User', ($user ? s(fullname($user)) : 'Deleted') . ' (ID: ' . $issuance->userid . ')'],
+    ['Course', ($course ? format_string($course->fullname) : 'Deleted') . ' (ID: ' . $issuance->courseid . ')'],
+    ['Template ID', s($issuance->templateid)],
     ['Status', get_string('status_' . $issuance->status, 'local_credentium')],
     ['Attempts', $issuance->attempts],
     ['Grade', $issuance->grade ?? 'N/A'],
@@ -83,8 +77,8 @@ $table->data = [
     ['Time Submitted', $issuance->timesubmitted ? userdate($issuance->timesubmitted) : 'Not submitted'],
     ['Time Issued', $issuance->timeissued ? userdate($issuance->timeissued) : 'Not issued'],
     ['Approval', $approvaltext],
-    ['Credential ID', $issuance->credentialid ?? 'None'],
-    ['Error Code', $issuance->errorcode ?? 'None'],
+    ['Credential ID', s($issuance->credentialid ?? 'None')],
+    ['Error Code', s($issuance->errorcode ?? 'None')],
     ['Error Message', s($issuance->errormessage ?? 'None')],
 ];
 echo html_writer::table($table);
@@ -95,7 +89,7 @@ if ($courseconfig) {
     $table = new html_table();
     $table->data = [
         ['Enabled', $courseconfig->enabled ? 'Yes' : 'No'],
-        ['Template ID', $courseconfig->templateid],
+        ['Template ID', s($courseconfig->templateid ?? 'None')],
         ['Min Grade', $courseconfig->mingrade ?? 'None'],
         ['Issuance Trigger', $courseconfig->issuancetrigger],
     ];
@@ -104,99 +98,57 @@ if ($courseconfig) {
     echo $OUTPUT->notification('No course configuration found', 'warning');
 }
 
-// Execute Task Section - Same detailed output as process_single.php.
-$action = optional_param('action', '', PARAM_ALPHA);
+// Run the task at once and show what it does. Not for a request that needs a second thought
+// first: the report's Retry asks for one.
+$mayexecute = static fn(\stdClass $issuance): bool => local_credentium_is_enabled()
+    && approval::may_resend($issuance)
+    && $issuance->status !== approval::ISSUANCE_REJECTED
+    && !approval::resend_is_risky($issuance);
 
-if ($action === 'execute' && confirm_sesskey()) {
+if (optional_param('action', '', PARAM_ALPHA) === 'execute' && data_submitted() && confirm_sesskey()) {
     echo html_writer::tag('h3', 'Task Execution', ['class' => 'mt-4']);
 
-    // Smart retry: Refresh grade if NULL and sendgrade is enabled.
-    require_once(__DIR__ . '/lib.php');
-    $sendgrade = $courseconfig && !empty($courseconfig->sendgrade);
+    if (!$mayexecute($issuance) || !issue_credential::resend((int) $issuance->id, false)) {
+        echo $OUTPUT->notification(get_string('retrynotallowed', 'local_credentium'), 'error');
+    } else {
+        $task = new issue_credential();
+        $task->set_custom_data(['issuanceid' => $issuance->id]);
 
-    if ($sendgrade && is_null($issuance->grade)) {
-        echo html_writer::tag('p', 'Attempting to refresh grade from gradebook...');
+        $exception = null;
+        ob_start();
+        try {
+            $task->execute();
+        } catch (Throwable $e) {
+            $exception = $e;
+        }
+        $output = ob_get_clean();
 
-        // Attempt to fetch grade from gradebook.
-        require_once($CFG->libdir . '/gradelib.php');
-        require_once($CFG->dirroot . '/grade/querylib.php');
-        $coursegrade = \grade_get_course_grade($issuance->userid, $issuance->courseid);
-
-        if ($coursegrade && isset($coursegrade->grade)) {
-            $issuance->grade = $coursegrade->grade;
-            $issuance->timemodified = time();
-            $DB->update_record('local_credentium_issuances', $issuance);
-            echo $OUTPUT->notification("Grade refreshed from gradebook: {$coursegrade->grade}", 'success');
-        } else {
-            echo $OUTPUT->notification('Warning: Grade still not available in gradebook', 'warning');
+        $preformatted = ['class' => 'border p-3 bg-light', 'style' => 'max-height: 400px; overflow-y: auto;'];
+        echo html_writer::tag('h4', 'Task Output', ['class' => 'mt-3']);
+        echo html_writer::tag('pre', s($output), $preformatted);
+        if ($exception) {
+            echo $OUTPUT->notification('Task execution failed with exception: ' . s($exception->getMessage()), 'error');
+            echo html_writer::tag('pre', s($exception->getTraceAsString()), $preformatted);
         }
     }
 
-    // Create and execute the task directly.
-    $task = new \local_credentium\task\issue_credential();
-    $task->set_custom_data(['issuanceid' => $issuance->id]);
-
-    echo html_writer::tag('p', 'Executing task for issuance ID: ' . $issuance->id);
-
-    // Capture mtrace output.
-    ob_start();
-
-    // Execute the task directly.
-    try {
-        $task->execute();
-        $output = ob_get_clean();
-
-        echo html_writer::tag('h4', 'Task Output', ['class' => 'mt-3']);
-        echo html_writer::tag('pre', s($output), [
-            'class' => 'border p-3 bg-light',
-            'style' => 'max-height: 400px; overflow-y: auto;',
-        ]);
-
-        // Check if output contains errors to determine actual success.
-        if (stripos($output, 'ERROR:') !== false || stripos($output, 'Error issuing') !== false) {
-            echo $OUTPUT->notification('Task completed but credential issuance failed - see output above for details', 'error');
-        } else if (stripos($output, 'Successfully issued credential') !== false) {
-            echo $OUTPUT->notification('Credential issued successfully!', 'success');
-        } else {
-            echo $OUTPUT->notification('Task completed - check output above for details', 'info');
-        }
-    } catch (Exception $e) {
-        $output = ob_get_clean();
-
-        echo html_writer::tag('h4', 'Task Output', ['class' => 'mt-3']);
-        echo html_writer::tag('pre', s($output), [
-            'class' => 'border p-3 bg-light',
-            'style' => 'max-height: 400px; overflow-y: auto;',
-        ]);
-
-        echo $OUTPUT->notification('Task execution failed with exception: ' . $e->getMessage(), 'error');
-        echo html_writer::tag('h4', 'Exception Details', ['class' => 'mt-3']);
-        echo html_writer::tag('pre', s($e->getTraceAsString()), [
-            'class' => 'border p-3 bg-light',
-            'style' => 'max-height: 400px; overflow-y: auto;',
-        ]);
-    }
-
-    // Reload updated issuance record.
-    $issuance = $DB->get_record('local_credentium_issuances', ['id' => $id]);
+    $issuance = $DB->get_record('local_credentium_issuances', ['id' => $id], '*', MUST_EXIST);
     echo html_writer::tag('h4', 'Updated Status', ['class' => 'mt-4']);
     $statustable = new html_table();
     $statustable->data = [
         ['Status', get_string('status_' . $issuance->status, 'local_credentium')],
         ['Attempts', $issuance->attempts],
-        ['Error Code', $issuance->errorcode ?? 'None'],
+        ['Error Code', s($issuance->errorcode ?? 'None')],
         ['Error Message', s($issuance->errormessage ?? 'None')],
-        ['Credential ID', $issuance->credentialid ?? 'None'],
+        ['Credential ID', s($issuance->credentialid ?? 'None')],
     ];
     echo html_writer::table($statustable);
 
     echo html_writer::tag('hr', '', ['class' => 'my-4']);
 }
 
-// Test API connection.
 echo html_writer::tag('h3', 'API Connection Test', ['class' => 'mt-4']);
 try {
-    require_once(__DIR__ . '/lib.php');
     $resolvedconfig = local_credentium_resolve_category_config($issuance->courseid);
 
     $client = new \local_credentium\api\client(
@@ -208,7 +160,7 @@ try {
 
     // Try to get templates.
     echo html_writer::tag('p', 'Testing template fetch...');
-    $templates = $client->get_templates(false);
+    $templates = $client->get_templates(true);
     echo $OUTPUT->notification('Found ' . count($templates) . ' templates', 'success');
 
     // Check if template exists.
@@ -234,13 +186,12 @@ try {
 echo html_writer::tag('h3', 'Actions', ['class' => 'mt-4']);
 
 // Execute Task Now button (shows detailed output on same page).
-if (approval::may_submit($issuance)) {
-    echo html_writer::link(
-        new moodle_url('/local/credentium/debug.php', ['id' => $issuance->id, 'action' => 'execute', 'sesskey' => sesskey()]),
+if ($mayexecute($issuance)) {
+    echo $OUTPUT->single_button(
+        new moodle_url('/local/credentium/debug.php', ['id' => $issuance->id, 'action' => 'execute']),
         'Execute Task Now (Show Details)',
-        ['class' => 'btn btn-warning']
+        'post'
     );
-    echo ' ';
 }
 
 echo html_writer::link(

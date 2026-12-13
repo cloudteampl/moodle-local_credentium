@@ -28,7 +28,7 @@ require_once(__DIR__ . '/lib.php');
 use local_credentium\task\sync_claim_status;
 
 require_login();
-require_capability('moodle/site:config', context_system::instance());
+require_capability('local/credentium:manage', context_system::instance());
 require_sesskey();
 
 $returnurl = new moodle_url('/local/credentium/claimreport.php');

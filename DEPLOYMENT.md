@@ -36,7 +36,8 @@ This creates (version read from `version.php`, e.g. `2.0.6`):
 **Option 2: Command Line**
 ```bash
 cd /path/to/moodle
-unzip -d local/ /path/to/local_credentium-2.0.0.zip
+unzip -d local/ /path/to/local_credentium-X.Y.Z.zip          # Moodle 4.5
+unzip -d public/local/ /path/to/local_credentium-X.Y.Z.zip   # Moodle 5.1 and later
 php admin/cli/upgrade.php
 ```
 

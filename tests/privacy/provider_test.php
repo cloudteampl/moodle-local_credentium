@@ -175,4 +175,44 @@ final class provider_test extends \core_privacy\tests\provider_testcase {
         $count = $DB->count_records('local_credentium_issuances', ['courseid' => $course->id]);
         $this->assertEquals(0, $count);
     }
+
+    /**
+     * The template name comes from the category of the issuance, and only once.
+     */
+    public function test_export_with_the_same_template_in_two_categories(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $user = $this->getDataGenerator()->create_user();
+        $course = $this->getDataGenerator()->create_course();
+        foreach ([0 => 'Global', 7 => 'Faculty A', 8 => 'Faculty B'] as $categoryid => $name) {
+            $DB->insert_record('local_credentium_templates_cache', (object) [
+                'templateid' => 'tmpl-1',
+                'categoryid' => $categoryid ?: null,
+                'name' => $name,
+                'timecached' => time(),
+            ]);
+        }
+        foreach ([8, null] as $categoryid) {
+            $DB->insert_record('local_credentium_issuances', (object) [
+                'userid' => $user->id,
+                'courseid' => $course->id,
+                'categoryid' => $categoryid,
+                'templateid' => 'tmpl-1',
+                'status' => 'issued',
+                'timecreated' => time() - (int) $categoryid,
+                'timemodified' => time(),
+            ]);
+        }
+
+        foreach ([\context_course::instance($course->id), \context_user::instance($user->id)] as $context) {
+            provider::export_user_data(
+                new \core_privacy\local\request\approved_contextlist($user, 'local_credentium', [$context->id])
+            );
+            $data = \core_privacy\local\request\writer::with_context($context)->get_data([
+                get_string('pluginname', 'local_credentium'),
+                get_string('issuancehistory', 'local_credentium'),
+            ]);
+            $this->assertSame(['Faculty B', 'Global'], array_column($data->issuances, 'templatename'));
+        }
+    }
 }

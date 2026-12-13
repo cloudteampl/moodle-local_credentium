@@ -50,15 +50,19 @@ class client {
     /**
      * Constructor for API client.
      *
-     * @param string|null $apiurl API URL (defaults to global config)
-     * @param string|null $apikey API key (defaults to global config)
+     * The address and the key belong together: unless both are given, both come from the
+     * global configuration, so that no key is ever sent to an address it was not meant for.
+     *
+     * @param string|null $apiurl API URL
+     * @param string|null $apikey API key
      * @param int|null $categoryid Category ID for cache isolation (null = global cache)
      */
     public function __construct($apiurl = null, $apikey = null, $categoryid = null) {
         require_once(__DIR__ . '/../../lib.php');
-        $this->apiurl = $apiurl ?: get_config('local_credentium', 'apiurl');
+        $own = !empty($apiurl) && !empty($apikey);
+        $this->apiurl = $own ? $apiurl : get_config('local_credentium', 'apiurl');
         // The stored global key is encrypted at rest; the accessor decrypts it.
-        $this->apikey = $apikey ?: local_credentium_get_global_apikey();
+        $this->apikey = $own ? $apikey : local_credentium_get_global_apikey();
         $this->categoryid = $categoryid;
 
         // Validate API URL.
@@ -81,27 +85,19 @@ class client {
     /**
      * Fetch the credential templates, from the per-category cache when fresh.
      *
-     * @param bool $activeonly Only return templates that carry assessments.
+     * @param bool $refresh Ask Credentium even when the cache is fresh.
      * @return array List of template objects.
      */
-    public function get_templates($activeonly = true) {
-        // Try to get from cache first.
-        $cachedtemplates = $this->get_cached_templates($activeonly);
+    public function get_templates(bool $refresh = false) {
+        $cachedtemplates = $refresh ? null : $this->get_cached_templates();
         if ($cachedtemplates !== null) {
             return $cachedtemplates;
         }
 
-        // Cache miss, fetch from API.
-        $params = $activeonly ? ['assessmentsOnly' => 'true'] : [];
-        try {
-            $response = $this->request('GET', '/credential-template', $params);
-            $templates = is_array($response) ? $response : [];
-            $this->cache_templates($templates);
-            return $templates;
-        } catch (\Exception $e) {
-            // Re-throw the exception to be caught by the test page.
-            throw $e;
-        }
+        $response = $this->request('GET', '/credential-template');
+        $templates = is_array($response) ? $response : [];
+        $this->cache_templates($templates);
+        return $templates;
     }
 
     /**
@@ -112,6 +108,7 @@ class client {
      * @param \stdClass $course Course the credential is for (not transmitted).
      * @param array $additionaldata Optional extras; 'grade' is sent when present.
      * @return \stdClass {credential_id: the issueRequestId, approval: see {@see approval::from_api()}}
+     * @throws \moodle_exception 'error:noanswer' when Credentium may have accepted the request all the same.
      */
     public function issue_credential($templateid, $user, $course, $additionaldata = []) {
         $data = self::build_issue_payload(
@@ -123,16 +120,19 @@ class client {
 
         try {
             $response = $this->request('POST', '/credential-issue-requests', [], $data);
-            if (!is_object($response) || empty($response->issueRequestId)) {
-                throw new \moodle_exception('invalidresponse', 'local_credentium', '', null, json_encode($response));
+        } catch (\moodle_exception $e) {
+            if ($e->errorcode === 'error:noanswer') {
+                throw $e;
             }
-            return (object) [
-                'credential_id' => (string) $response->issueRequestId,
-                'approval' => approval::from_api($response->approval ?? null),
-            ];
-        } catch (\Exception $e) {
-            throw new \moodle_exception('issuancefailed', 'local_credentium', '', $e->getMessage(), $e);
+            throw new \moodle_exception('issuancefailed', 'local_credentium', '', $e->getMessage(), $e->debuginfo);
         }
+        if (!is_object($response) || empty($response->issueRequestId)) {
+            throw new \moodle_exception('error:noanswer', 'local_credentium', '', null, json_encode($response));
+        }
+        return (object) [
+            'credential_id' => (string) $response->issueRequestId,
+            'approval' => approval::from_api($response->approval ?? null),
+        ];
     }
 
     /**
@@ -217,7 +217,8 @@ class client {
                 $debuginfo .= "HTTP Code: {$httpcode}\n";
                 $debuginfo .= "Invalid JSON response: " . json_last_error_msg() . "\n";
                 $debuginfo .= "Raw Response: " . s($responsebody);
-                throw new \moodle_exception('invalidjsonresponse', 'local_credentium', '', null, $debuginfo);
+                $errorcode = $method === 'POST' ? 'error:noanswer' : 'invalidjsonresponse';
+                throw new \moodle_exception($errorcode, 'local_credentium', '', null, $debuginfo);
             }
             return $decoded;
         } else {
@@ -225,18 +226,19 @@ class client {
             $debuginfo = "URL: {$url}\n";
             $debuginfo .= "HTTP Method: {$method}\n";
             $debuginfo .= "HTTP Code: {$httpcode}\n";
-            $debuginfo .= "Request Headers:\n" . s($info['request_header'] ?? 'Not available') . "\n\n";
             $debuginfo .= "Raw Response Body:\n" . s($responsebody);
 
-            // Log the error details immediately so they appear in mtrace output.
             local_credentium_log("API Request Failed", [
                 'url' => parse_url($url, PHP_URL_PATH),
                 'method' => $method,
                 'http_code' => $httpcode,
             ]);
-            mtrace("API ERROR - HTTP {$httpcode}");
-            mtrace("URL: {$url}");
-            mtrace("Response Body: " . s($responsebody));
+
+            // The request went out, and the connection or a gateway gave up on the answer.
+            $sent = $httpcode === 0 && ($info['size_upload'] ?? 0) > 0;
+            if ($method === 'POST' && ($sent || in_array($httpcode, [502, 504], true))) {
+                throw new \moodle_exception('error:noanswer', 'local_credentium', '', null, $debuginfo);
+            }
 
             // Try to parse error response for better error messages.
             $errormessage = "API request failed with HTTP code {$httpcode}.";
@@ -247,7 +249,6 @@ class client {
                     if (isset($decoded->errors->Grade) && is_array($decoded->errors->Grade)) {
                         $errormessage = "Grade field is required by this credential template. "
                             . "Please enable 'Send grade with credential' in the course settings.";
-                        mtrace("SOLUTION: Enable 'Send grade with credential' in course Credentium settings.");
                     } else {
                         // Generic validation error.
                         $errormessage = "Validation error: " . json_encode($decoded->errors);
@@ -319,10 +320,9 @@ class client {
     /**
      * Get cached templates with category isolation.
      *
-     * @param bool $activeonly Only return active templates
      * @return array|null Templates or null if cache miss
      */
-    private function get_cached_templates($activeonly = true) {
+    private function get_cached_templates() {
         global $DB;
 
         // Check if cache exists for this category and is not older than 1 hour
@@ -339,7 +339,6 @@ class client {
         }
 
         if ($cachetime && (time() - $cachetime < 3600)) {
-            // Build SQL for category and active filter.
             // Handle NULL categoryid explicitly for MariaDB/MySQL compatibility
             // (these databases do not support IS NOT DISTINCT FROM syntax).
             if ($this->categoryid === null) {
@@ -348,10 +347,6 @@ class client {
             } else {
                 $wheresql = 'categoryid = :categoryid';
                 $params = ['categoryid' => $this->categoryid];
-            }
-            if ($activeonly) {
-                $wheresql .= ' AND active = :active';
-                $params['active'] = 1;
             }
 
             $records = $DB->get_records_select('local_credentium_templates_cache', $wheresql, $params, 'name ASC');

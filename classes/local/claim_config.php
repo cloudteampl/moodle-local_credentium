@@ -33,16 +33,22 @@ namespace local_credentium\local;
  *
  * Two shapes of configuration are supported:
  *  - global credentials in the plugin config;
- *  - per-category credentials (category mode), resolved from the course the
- *    credential was issued for and decrypted by the category resolver.
+ *  - per-category credentials (category mode), resolved from the issuance the
+ *    credential came from and decrypted by the category resolver.
  *
  * The stored URL targets the legacy issue surface (`{apiurl}/credential/issue`),
  * so it usually ends in `/api`; the claim feature calls the v2 surface
  * (`{base}/api/credential-issue-requests/...`), so the URL is normalised here.
  */
 class claim_config {
-    /** @var array Per-request cache of resolved credentials, keyed by course id. */
-    protected static $coursecache = [];
+    /** @var array Per-request cache of the category whose credentials a course uses, keyed by course id. */
+    private static $coursecache = [];
+
+    /** @var array Per-request cache of resolved credentials, keyed by category id. */
+    private static $categorycache = [];
+
+    /** @var bool|null Whether any category has a configuration, null when not looked up yet. */
+    private static $hascategories = null;
 
     /**
      * Whether usable credentials (endpoint and key) can be resolved globally.
@@ -85,47 +91,116 @@ class claim_config {
     }
 
     /**
-     * Credentials that apply to credentials issued for a given course.
+     * Credentials with which a tracked credential was requested, as far as that is known.
      *
-     * Falls back to the global credentials whenever the course is unknown or no
-     * category-specific configuration can be resolved.
-     *
-     * @param int|null $courseid Course the credential was issued for.
+     * @param \stdClass $row Tracking row (keycategoryid, issuanceid, courseid).
      * @return \stdClass|null {apiurl, apikey}, or null when nothing is configured.
      */
-    public static function for_course(?int $courseid): ?\stdClass {
+    public static function for_row(\stdClass $row): ?\stdClass {
+        return array_values(self::candidates($row))[0] ?? null;
+    }
+
+    /**
+     * Credentials with which a tracked credential may have been requested, likeliest first.
+     *
+     * Only the organisation that issued a credential can answer for it, whatever became of the
+     * course since: it may have moved, be gone, or have a category with credentials of its own
+     * by now. Which credentials were used is recorded since version 3.3. For older requests
+     * this names all that come into question; the one that recognises the request is it.
+     *
+     * @param \stdClass $row Tracking row (keycategoryid, issuanceid, courseid).
+     * @return \stdClass[] {apiurl, apikey}, keyed by category id, 0 for the global credentials.
+     */
+    public static function candidates(\stdClass $row): array {
+        global $DB;
+        $recorded = (int) ($row->keycategoryid ?? 0);
+        if (isset($row->keycategoryid) && $recorded >= 0) {
+            $credentials = self::of_category($recorded);
+            if ($credentials !== null) {
+                return [$recorded => $credentials];
+            }
+        }
+
+        $categoryids = [];
+        self::$hascategories ??= $DB->record_exists('local_credentium_category_config', []);
+        if (self::$hascategories) {
+            $issuedin = empty($row->issuanceid)
+                ? false
+                : $DB->get_field('local_credentium_issuances', 'categoryid', ['id' => $row->issuanceid]);
+            if ($issuedin === false && $recorded < 0) {
+                // Noted by the cleanup when it deleted the issuance.
+                $issuedin = -$recorded;
+            }
+            if ($issuedin !== false) {
+                $categoryids[] = self::of_category((int) $issuedin) === null ? 0 : (int) $issuedin;
+            }
+            $categoryids[] = self::category_of_course(empty($row->courseid) ? 0 : (int) $row->courseid);
+        }
+        $categoryids[] = 0;
+
+        $candidates = [];
+        foreach (array_unique($categoryids) as $categoryid) {
+            $credentials = self::of_category($categoryid);
+            if ($credentials !== null && !in_array($credentials, $candidates)) {
+                $candidates[$categoryid] = $credentials;
+            }
+        }
+        return $candidates;
+    }
+
+    /**
+     * A category's own credentials, whether or not it is switched on.
+     *
+     * @param int $categoryid Category id, 0 for the global credentials.
+     * @return \stdClass|null {apiurl, apikey}, or null when it has none.
+     */
+    private static function of_category(int $categoryid): ?\stdClass {
         global $CFG;
-        if (empty($courseid)) {
+        require_once($CFG->dirroot . '/local/credentium/lib.php');
+        if ($categoryid === 0) {
             return self::global_credentials();
         }
-        if (array_key_exists($courseid, self::$coursecache)) {
-            return self::$coursecache[$courseid];
+        if (!array_key_exists($categoryid, self::$categorycache)) {
+            $config = local_credentium_get_category_config($categoryid);
+            self::$categorycache[$categoryid] = $config
+                ? self::build((string) $config->apiurl, (string) $config->apikey)
+                : null;
         }
+        return self::$categorycache[$categoryid];
+    }
 
-        require_once($CFG->dirroot . '/local/credentium/lib.php');
-        $resolved = null;
-        try {
-            $config = local_credentium_resolve_category_config($courseid);
-            if (is_object($config)) {
-                $resolved = self::build((string) ($config->apiurl ?? ''), (string) ($config->apikey ?? ''));
+    /**
+     * Category whose credentials a course uses now.
+     *
+     * @param int $courseid Course id, 0 when unknown.
+     * @return int Category id, 0 for the global credentials.
+     */
+    private static function category_of_course(int $courseid): int {
+        global $CFG;
+        if ($courseid === 0) {
+            return 0;
+        }
+        if (!array_key_exists($courseid, self::$coursecache)) {
+            require_once($CFG->dirroot . '/local/credentium/lib.php');
+            try {
+                self::$coursecache[$courseid] = (int) local_credentium_resolve_category_config($courseid)->keycategoryid;
+            } catch (\Throwable $e) {
+                // A deleted course (or any resolver failure) must not stop the sync.
+                self::$coursecache[$courseid] = 0;
             }
-        } catch (\Throwable $e) {
-            // A deleted course (or any resolver failure) must not stop the sync:
-            // fall through to the global credentials below.
-            $resolved = null;
         }
-
-        self::$coursecache[$courseid] = $resolved ?? self::global_credentials();
         return self::$coursecache[$courseid];
     }
 
     /**
-     * Forget cached per-course resolutions (used by tests and long-running tasks).
+     * Forget cached resolutions (used by tests and long-running tasks).
      *
      * @return void
      */
     public static function reset_cache(): void {
         self::$coursecache = [];
+        self::$categorycache = [];
+        self::$hascategories = null;
     }
 
     /**

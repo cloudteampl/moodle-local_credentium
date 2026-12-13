@@ -26,14 +26,13 @@ defined('MOODLE_INTERNAL') || die();
 
 $capabilities = [
 
-    // Manage global Credentium settings.
+    // Manage global Credentium settings. Nobody but those who may configure the site: whoever
+    // can change the API address decides where the learners' data goes.
     'local/credentium:manage' => [
-        'riskbitmask' => RISK_CONFIG,
+        'riskbitmask' => RISK_CONFIG | RISK_PERSONAL,
         'captype' => 'write',
         'contextlevel' => CONTEXT_SYSTEM,
-        'archetypes' => [
-            'manager' => CAP_ALLOW,
-        ],
+        'archetypes' => [],
         'clonepermissionsfrom' => 'moodle/site:config',
     ],
 

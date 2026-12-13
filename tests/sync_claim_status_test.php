@@ -352,14 +352,13 @@ final class sync_claim_status_test extends \advanced_testcase {
     }
 
     public function test_a_request_is_no_longer_polled_once_nothing_can_change(): void {
-        global $DB;
         set_config('enabled', 1, 'local_credentium');
         set_config('claimenabled', 1, 'local_credentium');
         $this->waiting_issuance();
         $this->run_task($this->make_task([], ['rq-1' => 'failed'], [], ['rq-1' => ['expired', -1]]));
         $this->assertCount(1, claimable::get_pollable());
 
-        $DB->set_field(claimable::TABLE, 'approvalexpires', time() - 32 * DAYSECS, ['credentialkey' => 'rq-1']);
+        $this->run_task($this->make_task([], ['rq-1' => 'failed'], [], ['rq-1' => ['expired', -32]]));
         $this->assertCount(0, claimable::get_pollable(), 'It can no longer be restored.');
 
         $this->waiting_issuance('rq-2');
@@ -412,7 +411,7 @@ final class sync_claim_status_test extends \advanced_testcase {
     }
 
     /**
-     * Create an issuance whose request waits for approval.
+     * Create an issuance whose request waits for approval, its deadline just passed.
      *
      * @param string $key Credentium issueRequestId.
      * @return \stdClass
@@ -437,7 +436,7 @@ final class sync_claim_status_test extends \advanced_testcase {
             $key,
             $issuance->id,
             (int) $course->id,
-            (object) ['state' => approval::PENDING, 'expires' => time() + DAYSECS]
+            (object) ['state' => approval::PENDING, 'expires' => time() - 60]
         );
         return $issuance;
     }
@@ -541,20 +540,180 @@ final class sync_claim_status_test extends \advanced_testcase {
              * connector plugin (whose category resolver a bare checkout may not have).
              *
              * @param \stdClass $row Tracking row.
-             * @return \stdClass|null
+             * @return \stdClass[]
              */
-            protected function resolve_config(\stdClass $row): ?\stdClass {
+            protected function candidates(\stdClass $row): array {
                 if (!$this->percourse) {
-                    return parent::resolve_config($row);
+                    return parent::candidates($row);
                 }
                 $courseid = (int) ($row->courseid ?? 0);
-                return (object) ['apiurl' => 'https://api.example.com', 'apikey' => 'key-' . $courseid];
+                return [(object) ['apiurl' => 'https://api.example.com', 'apikey' => 'key-' . $courseid]];
             }
         };
         $task->source = $source;
         $task->percourse = $percourse;
         $task->countingclient = $client;
         $task->set_client($client);
+        return $task;
+    }
+
+    /**
+     * Which organisation issued a credential may not be known: the records of version 3.2 only
+     * name the category that the course was in when it was completed.
+     *
+     * @param string $issuer Whose credential it is: a (by the record), b (course now) or global.
+     * @param int $refused HTTP code for the keys that do not know it, 200 for an empty answer.
+     * @param string[] $asked Keys that are asked about it, in this order.
+     * @dataProvider unrecorded_issuer_provider
+     */
+    public function test_the_issuer_of_an_older_credential_is_found(string $issuer, int $refused, array $asked): void {
+        global $DB;
+        foreach (['enabled', 'claimenabled', 'categorymode'] as $name) {
+            set_config($name, 1, 'local_credentium');
+        }
+        set_config('apiurl', 'https://api.example.com/api', 'local_credentium');
+        local_credentium_set_global_apikey('global');
+        $ids = ['global' => 0];
+        foreach (['a', 'b'] as $name) {
+            $ids[$name] = (int) $this->getDataGenerator()->create_category()->id;
+            local_credentium_save_category_config((object) [
+                'categoryid' => $ids[$name],
+                'enabled' => 1,
+                'apiurl' => 'https://api.example.com/api',
+                'apikey' => $name,
+            ]);
+        }
+        $user = $this->getDataGenerator()->create_user();
+        $course = $this->getDataGenerator()->create_course(['category' => $ids['b']]);
+        $DB->insert_record('local_credentium_issuances', (object) [
+            'userid' => $user->id,
+            'courseid' => $course->id,
+            'categoryid' => $ids['a'],
+            'templateid' => 'tmpl-1',
+            'credentialid' => 'rq-1',
+            'status' => 'issued',
+            'timecreated' => time(),
+            'timemodified' => time(),
+        ]);
+
+        $calls = new \ArrayObject();
+        $this->run_task($this->make_task_for_issuer($issuer, $refused, $calls));
+
+        $this->assertSame($asked, (array) $calls);
+        $row = $DB->get_record(claimable::TABLE, ['credentialkey' => 'rq-1'], '*', MUST_EXIST);
+        $this->assertSame('issued', $row->remotestatus);
+        $this->assertEquals($ids[$issuer], $row->keycategoryid);
+        $this->assertEquals(0, get_config('local_credentium', 'claimlastrununmatched'));
+        // That another key was refused is of no concern once the right one was found.
+        $this->assertSame('', get_config('local_credentium', 'claimlastrunerror'));
+
+        // Only presumed: the others are still asked when it does not know the credential.
+        $DB->set_field(claimable::TABLE, 'keycategoryid', -$ids['a'], ['id' => $row->id]);
+        $DB->delete_records('local_credentium_issuances');
+        $calls->exchangeArray([]);
+        $this->run_task($this->make_task_for_issuer($issuer, $refused, $calls));
+        $this->assertSame($asked, (array) $calls);
+        $this->assertEquals($ids[$issuer], $DB->get_field(claimable::TABLE, 'keycategoryid', ['id' => $row->id]));
+
+        // From then on only the right one is asked.
+        $calls->exchangeArray([]);
+        $this->run_task($this->make_task_for_issuer($issuer, $refused, $calls));
+        $this->assertSame([$issuer], (array) $calls);
+    }
+
+    public function test_a_refused_key_is_reported_when_no_other_knows_the_credential(): void {
+        global $DB;
+        foreach (['enabled', 'claimenabled', 'categorymode'] as $name) {
+            set_config($name, 1, 'local_credentium');
+        }
+        set_config('apiurl', 'https://api.example.com/api', 'local_credentium');
+        local_credentium_set_global_apikey('global');
+        $category = $this->getDataGenerator()->create_category();
+        $course = $this->getDataGenerator()->create_course(['category' => $category->id]);
+        local_credentium_save_category_config((object) [
+            'categoryid' => $category->id,
+            'enabled' => 1,
+            'apiurl' => 'https://api.example.com/api',
+            'apikey' => 'refused',
+        ]);
+        claimable::record_candidate(2, 'rq-1', null, (int) $course->id);
+        $task = $this->make_task_for_issuer('nobody', 200, new \ArrayObject());
+        $build = $task->build;
+        $refusing = $this->make_task_for_issuer('nobody', 401, new \ArrayObject())->build;
+        $task->build = static fn($config) => $config->apikey === 'refused' ? $refusing($config) : $build($config);
+
+        $this->run_task($task);
+
+        $this->assertEquals(1, get_config('local_credentium', 'claimlastrununmatched'));
+        $this->assertStringContainsString('401', get_config('local_credentium', 'claimlastrunerror'));
+        $this->assertSame(apiclient::FAIL_AUTH, get_config('local_credentium', 'claimlastrunerrorkind'));
+    }
+
+    /**
+     * Issuers, and the way to find them.
+     *
+     * @return array
+     */
+    public static function unrecorded_issuer_provider(): array {
+        return [
+            'the one on record' => ['a', 200, ['a']],
+            'the category the course is in' => ['b', 200, ['a', 'b']],
+            'the global credentials' => ['global', 200, ['a', 'b', 'global']],
+            'other keys no longer valid' => ['global', 401, ['a', 'b', 'global']],
+        ];
+    }
+
+    /**
+     * Sync task for an API at which only one key knows any credential.
+     *
+     * @param string $issuer That key.
+     * @param int $refused HTTP code for the others, 200 for an empty answer.
+     * @param \ArrayObject $calls Receives the key of each call.
+     * @return \local_credentium\task\sync_claim_status
+     */
+    private function make_task_for_issuer(string $issuer, int $refused, \ArrayObject $calls) {
+        $task = new class extends \local_credentium\task\sync_claim_status {
+            /** @var \Closure Builds the client for a key. */
+            public \Closure $build;
+
+            /**
+             * Client for one set of credentials.
+             *
+             * @param \stdClass $config Credentials.
+             * @return apiclient
+             */
+            protected function get_client(\stdClass $config): apiclient {
+                return ($this->build)($config);
+            }
+        };
+        $task->build = static function (\stdClass $config) use ($issuer, $refused, $calls): apiclient {
+            $client = new class ($config->apiurl, $config->apikey) extends apiclient {
+                /** @var \Closure Answers a request. */
+                public \Closure $answer;
+
+                /**
+                 * Answer without reaching the network.
+                 *
+                 * @param string $method HTTP method.
+                 * @param string $url Request URL.
+                 * @param string[] $headers Request headers.
+                 * @param string|null $body Request body.
+                 * @return array [http_code, response_body, curl_info]
+                 */
+                protected function raw_request(string $method, string $url, array $headers, ?string $body): array {
+                    return ($this->answer)(json_decode($body)->issueRequestIds);
+                }
+            };
+            $client->answer = static function (array $ids) use ($config, $issuer, $refused, $calls): array {
+                $calls[] = $config->apikey;
+                if ($config->apikey !== $issuer) {
+                    return [$refused, json_encode(['results' => []]), []];
+                }
+                $result = static fn($id) => ['issueRequestId' => $id, 'status' => 'issued'];
+                return [200, json_encode(['results' => array_map($result, $ids)]), []];
+            };
+            return $client;
+        };
         return $task;
     }
 

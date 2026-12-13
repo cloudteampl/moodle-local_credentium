@@ -114,6 +114,18 @@ function local_credentium_save_course_config($config) {
 }
 
 /**
+ * Read the plugin's settings afresh the next time they are needed.
+ *
+ * Moodle keeps them in memory, and a task runner can work for half an hour: without this, it
+ * would go on issuing after the plugin was switched off, or with a key that was replaced.
+ *
+ * @return void
+ */
+function local_credentium_reload_config(): void {
+    cache_helper::invalidate_by_definition('core', 'config', [], 'local_credentium');
+}
+
+/**
  * Check if Credentium is enabled globally.
  *
  * @return bool True if enabled
@@ -269,8 +281,15 @@ function local_credentium_save_category_config($config) {
 /**
  * Resolve category configuration for a course by walking up the category tree.
  *
+ * Callers that issue credentials must check `enabled`: a category can be switched off. Its
+ * credentials are returned all the same, because learners can still claim what they have.
+ *
+ * Not cached: a task runner lives long enough to miss that a category was paused.
+ *
+ * `keycategoryid` says whose credentials these are: those of that category, or the global ones (0).
+ *
  * @param int $courseid The course ID
- * @return stdClass|null Category configuration or null if none found
+ * @return stdClass Configuration of the nearest configured category, or the global one
  */
 function local_credentium_resolve_category_config($courseid) {
     global $DB;
@@ -280,6 +299,7 @@ function local_credentium_resolve_category_config($courseid) {
         // Fall back to global config.
         $globalconfig = (object)[
             'categoryid' => null,
+            'keycategoryid' => 0,
             'apiurl' => get_config('local_credentium', 'apiurl'),
             'apikey' => local_credentium_get_global_apikey(),
             'paused' => 0,
@@ -296,18 +316,6 @@ function local_credentium_resolve_category_config($courseid) {
         return $globalconfig;
     }
 
-    // Static cache to avoid repeated queries in same request.
-    static $cache = [];
-    if (defined('PHPUNIT_TEST') && PHPUNIT_TEST) {
-        // A function-level static outlives the per-test database reset, so under
-        // PHPUnit a cached entry can describe a course id that now belongs to a
-        // different course. Tests always start from a cold cache instead.
-        $cache = [];
-    }
-    if (isset($cache[$courseid])) {
-        return $cache[$courseid];
-    }
-
     // Get course record.
     $course = $DB->get_record('course', ['id' => $courseid], 'id, category', MUST_EXIST);
 
@@ -315,13 +323,13 @@ function local_credentium_resolve_category_config($courseid) {
         // Site-level course, use global config.
         $result = (object)[
             'categoryid' => null,
+            'keycategoryid' => 0,
             'apiurl' => get_config('local_credentium', 'apiurl'),
             'apikey' => local_credentium_get_global_apikey(),
             'paused' => 0,
             'ratelimit' => null,
             'enabled' => get_config('local_credentium', 'enabled'),
         ];
-        $cache[$courseid] = $result;
         return $result;
     }
 
@@ -338,36 +346,30 @@ function local_credentium_resolve_category_config($courseid) {
     while ($category && $depth < $maxdepth) {
         $catconfig = local_credentium_get_category_config($category->id);
 
-        if ($catconfig && $catconfig->enabled) {
-            // Check if this category has custom credentials or uses global.
-            if (!empty($catconfig->apiurl) && !empty($catconfig->apikey)) {
-                // Category has custom credentials.
-                local_credentium_log('resolve_category_config - Found enabled category config with custom credentials', [
-                    'courseid' => $courseid,
-                    'categoryid' => $category->id,
-                    'depth' => $depth,
-                ]);
-                $cache[$courseid] = $catconfig;
-                return $catconfig;
-            } else {
-                // Category is enabled but uses global credentials
-                // Return global credentials with category's operational controls.
-                local_credentium_log('resolve_category_config - Found enabled category using global credentials', [
-                    'courseid' => $courseid,
-                    'categoryid' => $category->id,
-                    'depth' => $depth,
-                ]);
-                $result = (object)[
+        // The nearest category that does not follow its parent decides, switched on or off: one
+        // that is off must not be overruled by a parent or by the global credentials.
+        if ($catconfig && empty($catconfig->inheritparent)) {
+            $own = empty($catconfig->useglobal) && !empty($catconfig->apiurl) && !empty($catconfig->apikey);
+            local_credentium_log('resolve_category_config - Found category config', [
+                'courseid' => $courseid,
+                'categoryid' => $category->id,
+                'depth' => $depth,
+                'enabled' => (int) $catconfig->enabled,
+                'own_credentials' => $own ? 'yes' : 'no',
+            ]);
+            if (!$own) {
+                // Global credentials with the category's own switch and operational controls.
+                $catconfig = (object)[
                     'categoryid' => $category->id,
                     'apiurl' => get_config('local_credentium', 'apiurl'),
                     'apikey' => local_credentium_get_global_apikey(),
                     'paused' => $catconfig->paused ?? 0,
                     'ratelimit' => $catconfig->ratelimit ?? null,
-                    'enabled' => 1,
+                    'enabled' => $catconfig->enabled,
                 ];
-                $cache[$courseid] = $result;
-                return $result;
             }
+            $catconfig->keycategoryid = $own ? (int) $category->id : 0;
+            return $catconfig;
         }
 
         // Move to parent category.
@@ -387,13 +389,13 @@ function local_credentium_resolve_category_config($courseid) {
 
     $result = (object)[
         'categoryid' => null,
+            'keycategoryid' => 0,
         'apiurl' => get_config('local_credentium', 'apiurl'),
         'apikey' => local_credentium_get_global_apikey(),
         'paused' => 0,
         'ratelimit' => null,
         'enabled' => get_config('local_credentium', 'enabled'),
     ];
-    $cache[$courseid] = $result;
     return $result;
 }
 
@@ -423,12 +425,21 @@ function local_credentium_resolve_course_config($courseid) {
     // ALWAYS get API credentials from category or global (never from course level).
     $categoryconfig = local_credentium_resolve_category_config($courseid);
 
+    if (!empty($categoryconfig->categoryid) && empty($categoryconfig->enabled)) {
+        local_credentium_log('resolve_course_config - Switched off for the category', [
+            'courseid' => $courseid,
+            'categoryid' => $categoryconfig->categoryid,
+        ]);
+        return null;
+    }
+
     // Merge: course settings (templateid, sendgrade) + category/global credentials (apiurl, apikey).
     $courseconfig->apiurl = $categoryconfig->apiurl;
     $courseconfig->apikey = $categoryconfig->apikey;
     $courseconfig->paused = $categoryconfig->paused ?? 0;
     $courseconfig->ratelimit = $categoryconfig->ratelimit ?? null;
     $courseconfig->categoryid = $categoryconfig->categoryid ?? null;
+    $courseconfig->keycategoryid = $categoryconfig->keycategoryid;
 
     local_credentium_log('resolve_course_config - Merged config', [
         'courseid' => $courseid,
@@ -541,8 +552,8 @@ function local_credentium_claim_sync_interval_options() {
  * Read back from the task itself rather than from plugin config, so a schedule edited
  * directly under Server > Scheduled tasks is reported honestly.
  *
- * @return int|null Interval in minutes, or null when the schedule is a custom
- *                  expression that does not map onto a simple interval.
+ * @return int|null Interval in minutes, or null when the schedule is not one of those
+ *                  that the settings page offers.
  */
 function local_credentium_get_claim_sync_interval() {
     $task = local_credentium_get_claim_sync_task();
@@ -551,17 +562,22 @@ function local_credentium_get_claim_sync_interval() {
     }
     $minute = trim($task->get_minute());
     $hour = trim($task->get_hour());
+    foreach ([$task->get_day(), $task->get_month(), $task->get_day_of_week()] as $field) {
+        if (trim($field) !== '*') {
+            return null;
+        }
+    }
 
+    $interval = null;
     if ($hour === '*' && preg_match('~^\*/(\d+)$~', $minute, $matches)) {
-        return (int) $matches[1];
+        $interval = (int) $matches[1];
+    } else if ($minute === '0' && $hour === '*') {
+        $interval = (int) HOURMINS;
+    } else if ($minute === '0' && preg_match('~^\*/(\d+)$~', $hour, $matches)) {
+        $interval = ((int) $matches[1]) * HOURMINS;
     }
-    if ($minute === '0' && $hour === '*') {
-        return (int) HOURMINS;
-    }
-    if ($minute === '0' && preg_match('~^\*/(\d+)$~', $hour, $matches)) {
-        return ((int) $matches[1]) * HOURMINS;
-    }
-    return null;
+    // One that is not offered would be replaced by the first option when the form is saved.
+    return in_array($interval, array_keys(local_credentium_claim_sync_interval_options()), true) ? $interval : null;
 }
 
 /**

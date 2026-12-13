@@ -28,6 +28,8 @@ require_once($CFG->libdir . '/tablelib.php');
 require_once(__DIR__ . '/lib.php');
 
 use local_credentium\local\approval;
+use local_credentium\local\claimable;
+use local_credentium\task\issue_credential;
 
 $action = optional_param('action', '', PARAM_ALPHA);
 $id = optional_param('id', 0, PARAM_INT);
@@ -44,7 +46,6 @@ require_capability('local/credentium:viewreports', $context);
 
 $PAGE->set_context($context);
 $PAGE->set_url('/local/credentium/index.php', [
-    'action' => $action,
     'page' => $page,
     'perpage' => $perpage,
     'filter' => $filter,
@@ -59,74 +60,51 @@ $PAGE->set_heading(get_string('report', 'local_credentium'));
 // Handle actions.
 if ($action === 'retry' && $id) {
     require_sesskey();
-    require_once(__DIR__ . '/lib.php');
 
     $issuance = $DB->get_record('local_credentium_issuances', ['id' => $id]);
-
+    $error = null;
     if (!$issuance) {
-        redirect(
-            new moodle_url('/local/credentium/index.php'),
-            get_string('recordnotfound', 'local_credentium'),
-            null,
-            \core\output\notification::NOTIFY_ERROR
-        );
+        $error = 'recordnotfound';
+    } else if (!local_credentium_is_enabled()) {
+        $error = 'error:notenabled';
+    } else if (!approval::may_resend($issuance)) {
+        // The status may have changed since the report was opened.
+        $error = 'retrynotallowed';
+    }
+    if ($error) {
+        redirect($PAGE->url, get_string($error, 'local_credentium'), null, \core\output\notification::NOTIFY_ERROR);
     }
 
-    // The status may have changed since the report was opened.
-    if (!approval::may_resend($issuance)) {
-        redirect(
-            new moodle_url('/local/credentium/index.php'),
-            get_string('retrynotallowed', 'local_credentium'),
-            null,
-            \core\output\notification::NOTIFY_ERROR
-        );
+    // An approver said no to this one, or nobody knows whether the credential exists already:
+    // asking again has to be deliberate.
+    $question = null;
+    if ($issuance->status === approval::ISSUANCE_REJECTED) {
+        $question = 'approvalresendconfirm';
+    } else if (approval::resend_is_risky($issuance)) {
+        $question = 'resendconfirm';
     }
-
-    // An approver said no to this one, so asking again has to be deliberate.
-    if ($issuance->status === approval::ISSUANCE_REJECTED && !optional_param('confirm', 0, PARAM_BOOL)) {
+    if ($question && !optional_param('confirm', 0, PARAM_BOOL)) {
         echo $OUTPUT->header();
         echo $OUTPUT->confirm(
-            get_string('approvalresendconfirm', 'local_credentium'),
+            get_string($question, 'local_credentium'),
             new moodle_url($PAGE->url, ['action' => 'retry', 'id' => $id, 'confirm' => 1, 'sesskey' => sesskey()]),
-            new moodle_url('/local/credentium/index.php')
+            $PAGE->url
         );
         echo $OUTPUT->footer();
         exit;
     }
 
-    // Smart retry: Refresh grade if NULL and sendgrade is enabled.
-    $courseconfig = local_credentium_get_course_config($issuance->courseid);
-    $sendgrade = $courseconfig && !empty($courseconfig->sendgrade);
-    $grademessage = '';
-
-    if ($sendgrade && is_null($issuance->grade)) {
-        // Attempt to fetch grade from gradebook.
-        require_once($CFG->libdir . '/gradelib.php');
-        require_once($CFG->dirroot . '/grade/querylib.php');
-        $coursegrade = \grade_get_course_grade($issuance->userid, $issuance->courseid);
-
-        if ($coursegrade && isset($coursegrade->grade)) {
-            $issuance->grade = $coursegrade->grade;
-            $grademessage = " Grade refreshed: {$coursegrade->grade}.";
-        } else {
-            $grademessage = " Warning: Grade still not available.";
-        }
+    if (!issue_credential::resend((int) $issuance->id)) {
+        redirect(
+            $PAGE->url,
+            get_string('retrynotallowed', 'local_credentium'),
+            null,
+            \core\output\notification::NOTIFY_ERROR
+        );
     }
-
-    $issuance->status = 'pending';
-    $issuance->attempts = 0;
-    $issuance->errorcode = null;
-    $issuance->errormessage = null;
-    $issuance->timemodified = time();
-    $DB->update_record('local_credentium_issuances', $issuance);
-
-    $task = new \local_credentium\task\issue_credential();
-    $task->set_custom_data(['issuanceid' => $issuance->id]);
-    \core\task\manager::queue_adhoc_task($task);
-
     redirect(
-        new moodle_url('/local/credentium/index.php'),
-        get_string('retryscheduled', 'local_credentium') . $grademessage,
+        $PAGE->url,
+        get_string('retryscheduled', 'local_credentium'),
         null,
         \core\output\notification::NOTIFY_SUCCESS
     );
@@ -158,7 +136,7 @@ if (!empty($approvalcounts[approval::ISSUANCE_AWAITING])) {
         'local_credentium_issuances',
         "status IN ('pending', 'retrying')"
     );
-    if ($pendingcount > 0) {
+    if ($pendingcount > 0 && local_credentium_is_enabled() && has_capability('local/credentium:manage', $context)) {
         $processurl = new moodle_url('/local/credentium/process.php', ['sesskey' => sesskey()]);
         echo $OUTPUT->single_button(
             $processurl,
@@ -205,17 +183,16 @@ if (!empty($approvalcounts[approval::ISSUANCE_AWAITING])) {
     FROM {course} c
     JOIN {local_credentium_issuances} lci ON lci.courseid = c.id
     ORDER BY c.fullname
-    LIMIT 100
-");
+", null, 0, 100);
     $courseoptions = ['' => get_string('all')];
     foreach ($courses as $course) {
-        $courseoptions[$course->id] = $course->fullname;
+        $courseoptions[$course->id] = format_string($course->fullname, true, ['context' => $context]);
     }
     // If current courseid is not in the list, add it.
     if ($courseid && !isset($courseoptions[$courseid])) {
         $currentcourse = $DB->get_record('course', ['id' => $courseid]);
         if ($currentcourse) {
-            $courseoptions[$courseid] = $currentcourse->fullname;
+            $courseoptions[$courseid] = format_string($currentcourse->fullname, true, ['context' => $context]);
         }
     }
     echo html_writer::select($courseoptions, 'courseid', $courseid, null, ['class' => 'form-control']);
@@ -256,7 +233,7 @@ if (!empty($approvalcounts[approval::ISSUANCE_AWAITING])) {
     get_string('credentialtemplate', 'local_credentium'),
     get_string('status', 'local_credentium'),
     get_string('grade', 'local_credentium'),
-    get_string('issuedate', 'local_credentium'),
+    get_string('timecreated'),
     get_string('actions', 'local_credentium'),
     ];
     $table->define_columns($columns);
@@ -268,10 +245,14 @@ if (!empty($approvalcounts[approval::ISSUANCE_AWAITING])) {
     $table->pageable(true);
     $table->setup();
 
+    $namefields = \core_user\fields::for_name()->get_sql('u')->selects;
     $select = "lci.id, lci.userid, lci.courseid, lci.templateid, lci.status, lci.grade, lci.timecreated,
            lci.timemodified, lci.attempts, lci.errorcode, lci.errormessage, lci.credentialid,
-           lcc.approvalexpires, u.firstname, u.lastname, u.email, c.fullname as coursename";
-    $from = "{local_credentium_issuances} lci JOIN {user} u ON u.id = lci.userid JOIN {course} c ON c.id = lci.courseid
+           lcc.approvalexpires, lcc.remotestatus, c.fullname as coursename $namefields";
+    // Outer joins: an issuance outlives the course it came from.
+    $from = "{local_credentium_issuances} lci
+         LEFT JOIN {user} u ON u.id = lci.userid
+         LEFT JOIN {course} c ON c.id = lci.courseid
          LEFT JOIN {local_credentium_claims} lcc ON lcc.userid = lci.userid AND lcc.credentialkey = lci.credentialid";
     $where = "1=1";
     $params = [];
@@ -309,49 +290,36 @@ if (!empty($approvalcounts[approval::ISSUANCE_AWAITING])) {
     $totalcount = $DB->count_records_sql("SELECT COUNT(*) FROM $from WHERE $where", $params);
     $table->pagesize($perpage, $totalcount);
 
-    // Build sort SQL safely.
-    $sort = $table->get_sql_sort();
-
-    // Map column names to their SQL aliases for security.
-    if (!empty($sort)) {
-        // Parse the sort string to extract column and direction.
-        $sortparts = explode(' ', trim($sort));
-        $sortcolumn = $sortparts[0] ?? '';
-        $sortdirection = $sortparts[1] ?? 'ASC';
-
-        // Whitelist of allowed sort columns with their SQL aliases.
-        $sortablecolumns = [
-        'user' => 'u.lastname',
-        'course' => 'c.fullname',
-        'template' => 'lci.templateid',
-        'status' => 'lci.status',
-        'grade' => 'lci.grade',
-        'timecreated' => 'lci.timecreated',
-        ];
-
-        // Build ORDER BY clause with whitelisted columns only.
-        if (isset($sortablecolumns[$sortcolumn])) {
-            $sortdirection = ($sortdirection === 'DESC') ? 'DESC' : 'ASC';
-            $orderby = " ORDER BY " . $sortablecolumns[$sortcolumn] . " " . $sortdirection;
-        } else {
-            $orderby = '';
+    // Only these can be sorted by; the id keeps the pages apart when the values are equal.
+    $sortablecolumns = [
+        'user' => ['u.lastname', 'u.firstname'],
+        'course' => ['c.fullname'],
+        'template' => ['lci.templateid'],
+        'status' => ['lci.status'],
+        'grade' => ['lci.grade'],
+        'timecreated' => ['lci.timecreated'],
+    ];
+    $order = [];
+    foreach ($table->get_sort_columns() as $column => $direction) {
+        foreach ($sortablecolumns[$column] ?? [] as $field) {
+            $order[] = $field . ((int) $direction === SORT_ASC ? ' ASC' : ' DESC');
         }
-    } else {
-        $orderby = '';
     }
+    $order[] = 'lci.id DESC';
 
-    $sql = "SELECT $select FROM $from WHERE $where" . $orderby;
+    $sql = "SELECT $select FROM $from WHERE $where ORDER BY " . implode(', ', $order);
     $records = $DB->get_records_sql($sql, $params, $table->get_page_start(), $table->get_page_size());
 
     foreach ($records as $record) {
         $row = [];
-        // Create a user object for fullname function.
-        $userobj = new \stdClass();
-        $userobj->firstname = $record->firstname;
-        $userobj->lastname = $record->lastname;
-        $row[] = html_writer::link(new moodle_url('/user/profile.php', ['id' => $record->userid]), fullname($userobj));
-        $row[] = html_writer::link(new moodle_url('/course/view.php', ['id' => $record->courseid]), $record->coursename);
-        $row[] = $record->templateid;
+        $row[] = html_writer::link(new moodle_url('/user/profile.php', ['id' => $record->userid]), s(fullname($record)));
+        $row[] = $record->coursename === null
+            ? get_string('coursedeleted', '', $record->courseid)
+            : html_writer::link(
+                new moodle_url('/course/view.php', ['id' => $record->courseid]),
+                format_string($record->coursename, true, ['context' => $context])
+            );
+        $row[] = s($record->templateid);
 
         // Status with error info.
         $statustext = get_string('status_' . $record->status, 'local_credentium');
@@ -373,12 +341,17 @@ if (!empty($approvalcounts[approval::ISSUANCE_AWAITING])) {
                 'small text-muted'
             );
         }
-        $restorable = approval::restorable_until($record);
-        if ($restorable !== null) {
+        $openuntil = approval::open_until($record);
+        if ($openuntil !== null && $openuntil <= time()) {
+            $statuscell .= html_writer::div(get_string('resendaftercheck', 'local_credentium'), 'small text-muted');
+        } else if ($openuntil !== null && $record->status === approval::ISSUANCE_EXPIRED) {
             $statuscell .= html_writer::div(
-                get_string('resendafter', 'local_credentium', userdate($restorable, get_string('strftimedate', 'langconfig'))),
+                get_string('resendafter', 'local_credentium', userdate($openuntil, get_string('strftimedate', 'langconfig'))),
                 'small text-muted'
             );
+        }
+        if ($record->status === 'issued' && $record->remotestatus === claimable::STATUS_FAILED) {
+            $statuscell .= html_writer::div(get_string('issuedbutfailed', 'local_credentium'), 'small text-danger');
         }
         $row[] = $statuscell;
 
@@ -386,7 +359,7 @@ if (!empty($approvalcounts[approval::ISSUANCE_AWAITING])) {
         $row[] = userdate($record->timecreated);
 
         $actions = [];
-        if (approval::may_resend($record)) {
+        if (local_credentium_is_enabled() && approval::may_resend($record)) {
             $retryurl = new moodle_url($PAGE->url, ['action' => 'retry', 'id' => $record->id, 'sesskey' => sesskey()]);
             $actions[] = html_writer::link($retryurl, get_string('retry', 'local_credentium'), [
                 'class' => 'btn btn-sm btn-warning',

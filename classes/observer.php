@@ -25,6 +25,8 @@
 namespace local_credentium;
 
 use local_credentium\local\approval;
+use local_credentium\local\settings;
+use local_credentium\task\issue_credential;
 
 /**
  * Event observers: create issuance records on course completion and clean up
@@ -62,15 +64,6 @@ class observer {
             return;
         }
 
-        // Check if category config is paused.
-        if (!empty($config->paused)) {
-            local_credentium_log('Issuance skipped - category is paused', [
-                'courseid' => $courseid,
-                'categoryid' => $config->categoryid ?? null,
-            ]);
-            return;
-        }
-
         // Always use completion trigger now.
         if ($config->issuancetrigger !== 'completion') {
             return;
@@ -78,9 +71,7 @@ class observer {
 
         // Acquire lock to prevent race condition duplicates.
         // NOTE: Requires site to have a working lock backend (DB lock is default and works fine).
-        $lockfactory = \core\lock\lock_config::get_lock_factory('local_credentium');
-        $lockkey = "issue_{$courseid}_{$userid}";
-        $lock = $lockfactory->get_lock($lockkey, 10); // 10 second timeout.
+        $lock = issue_credential::lock_learner((int) $courseid, (int) $userid, 10);
 
         if (!$lock) {
             local_credentium_log('Could not acquire lock, skipping', [
@@ -128,18 +119,8 @@ class observer {
 
             $issuance->id = $DB->insert_record('local_credentium_issuances', $issuance);
 
-            // Queue task with consistent identity for reschedule matching.
-            // Use fully-qualified class name for correct task identity.
-            $task = new \local_credentium\task\issue_credential();
-            $task->set_custom_data([
-                'issuanceid' => $issuance->id,
-                'categoryid' => $issuance->categoryid,
-            ]);
-            $task->set_userid(0);  // Consistent: always run as admin/system.
-            $task->set_component('local_credentium');  // Explicit component.
-            $task->set_next_run_time(time() + 15);  // Always 15s delay for grade aggregation.
-
-            \core\task\manager::queue_adhoc_task($task);
+            // Always 15s delay for grade aggregation.
+            issue_credential::insert_task((int) $issuance->id, 15);
 
             local_credentium_log('Queued credential issuance task', [
                 'issuanceid' => $issuance->id,
@@ -188,5 +169,17 @@ class observer {
         // Remove the user's claim tracking rows too, and drop their cached counts.
         $DB->delete_records(\local_credentium\local\claimable::TABLE, ['userid' => $userid]);
         \local_credentium\local\claimable::purge_cache((int) $userid);
+    }
+
+    /**
+     * Forget the configuration, and with it the API key, of a deleted category.
+     *
+     * @param \core\event\course_category_deleted $event The category deletion event.
+     * @return void
+     */
+    public static function course_category_deleted(\core\event\course_category_deleted $event): void {
+        global $DB;
+        settings::forget_category((int) $event->objectid);
+        $DB->delete_records('local_credentium_templates_cache', ['categoryid' => $event->objectid]);
     }
 }

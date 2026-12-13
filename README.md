@@ -22,9 +22,9 @@ This plugin is **free and open source**, but it requires an active **paid subscr
 
 ### Core Functionality
 - **Automatic Credential Issuance**: Triggered when students complete a course
-- **Smart Grade Handling**: Automatically retries if grade aggregation is delayed (exponential backoff up to 1 hour)
+- **Smart Grade Handling**: Automatically retries if grade aggregation is delayed (growing intervals, up to about 45 minutes)
 - **Template-Based Credentials**: Select from your Credentium® templates for each course
-- **Comprehensive Admin Reporting**: View, filter, and export issuance history
+- **Comprehensive Admin Reporting**: View, filter and sort the issuance history
 - **User Notifications**: Students receive notifications when credentials are issued or failed
 
 ### Multi-Tenant Support (v2.0)
@@ -48,7 +48,7 @@ This plugin is **free and open source**, but it requires an active **paid subscr
 For organisations that require another person to approve credentials requested through the API (an add-on in Credentium®). Without it, nothing here applies.
 - **Honest Status**: The report shows *Awaiting approval* with its deadline, *Rejected* and *Expired without a decision*; a credential counts as *Issued* only once it was approved
 - **Decided in Credentium®**: Approvers decide in the Credentium® issuer panel. Moodle only shows the outcome, after the next status check
-- **No Second Credential**: A request that is waiting, or expired less than 30 days ago (it can still be restored in Credentium®), cannot be sent again. A rejected one can, by hand and after a confirmation
+- **No Second Credential**: A request that is waiting, or that expired and can still be restored in Credentium® (for 30 days), cannot be sent again. A rejected one can, by hand and after a confirmation
 - **Learners Stay Informed**: They are told that the credential is waiting, and notified when it is ready to claim
 
 ### GDPR Compliance
@@ -68,19 +68,18 @@ For organisations that require another person to approve credentials requested t
 2. **Event Observer** (`classes/observer.php`):
    - Checks if Credentium is enabled globally and for the course
    - Resolves API credentials (category or global)
-   - Checks if category is paused
    - Attempts to fetch course grade from gradebook
    - Creates pending issuance record in database
    - Queues adhoc task for asynchronous processing
 
 3. **Adhoc Task** (`classes/task/issue_credential.php`):
-   - Checks rate limits (if configured)
-   - Retries grade fetch if needed (up to 10 attempts with exponential backoff)
+   - Waits while the plugin is switched off, the category is paused or its rate limit is reached
+   - Retries grade fetch if needed (up to 5 times, over about 45 minutes)
    - Initializes API client with category-specific or global credentials
    - Sends credential issuance request to Credentium® API
    - Updates issuance status (issued/failed, or awaiting approval when the organisation requires it)
    - Triggers events and sends user notifications
-   - Implements retry logic with exponential backoff on API errors (max 3 attempts)
+   - Retries on API errors (3 attempts in total), but not when Credentium® may have accepted the request without answering
 
 4. **API Client** (`classes/api/client.php`):
    - Manages HTTP communication with Credentium® API
@@ -113,6 +112,7 @@ When a credential is issued, the following data is sent to Credentium® API:
 - Student last name
 - Course grade (if enabled and available)
 - Credential template ID
+- The person identifier chosen in the plugin settings, if any
 
 **Data Retention:** External data retention is controlled by Credentium®. Review their privacy policy at https://legal.cloudteam.global/credentium/privacy-policy
 
@@ -121,7 +121,7 @@ When a credential is issued, the following data is sent to Credentium® API:
 ### Fresh Installation
 
 1. Download the latest release ZIP from [GitHub Releases](https://github.com/cloudteampl/moodle-local_credentium/releases)
-2. Extract to `{moodle_root}/local/credentium/`
+2. Extract to `{moodle_root}/local/credentium/` (Moodle 4.5) or `{moodle_root}/public/local/credentium/` (Moodle 5.1 and later)
 3. Visit **Site Administration > Notifications** to complete installation
 4. Configure global settings at **Site Administration > Plugins > Local plugins > Credentium®**
 
@@ -137,19 +137,20 @@ When a credential is issued, the following data is sent to Credentium® API:
 
 ## Permissions & Capabilities
 
-The plugin defines five capabilities to control access to different features.
+The plugin defines six capabilities to control access to different features.
 
-**IMPORTANT: No roles are created automatically during installation.** All capabilities are assigned to the "Manager" archetype by default. You must manually grant permissions to other roles (like Teacher) if needed.
+**IMPORTANT: No roles are created automatically during installation.** Unless the table says otherwise, capabilities are assigned to the "Manager" archetype by default. You must manually grant permissions to other roles (like Teacher) if needed.
 
 ### Capabilities Overview
 
 | Capability | Description | Default Role | Context Level |
 |------------|-------------|--------------|---------------|
-| `local/credentium:manage` | Manage global plugin settings | Manager | System |
+| `local/credentium:manage` | Manage global plugin settings | None (site administrators) | System |
 | `local/credentium:managecourse` | Configure credentials for courses | Manager | Course |
 | `local/credentium:managecategory` | Configure credentials for categories | Manager | Category |
 | `local/credentium:viewreports` | View credential issuance reports | Manager | System |
 | `local/credentium:viewowncredentials` | View own issued credentials | User (all authenticated users) | User |
+| `local/credentium:claim` | Claim own credentials (*My credentials* page, banner) | User (all authenticated users) | User |
 
 ### Capabilities Detailed Description
 
@@ -163,9 +164,9 @@ The plugin defines five capabilities to control access to different features.
   - Configure data retention period
   - Enable/disable debug logging
   - Test API connection
+  - Process pending credentials and check claim statuses on demand
 - **Context**: System-level only
-- **Default assignment**: Manager role
-- **Clones permissions from**: `moodle/site:config` (site administrators have this by default)
+- **Default assignment**: None, so only site administrators. Give it only to people who may decide where learners' data is sent: it lets them change the API address
 
 #### `local/credentium:managecourse`
 - **Purpose**: Configure credential issuance for individual courses
@@ -183,7 +184,7 @@ The plugin defines five capabilities to control access to different features.
 - **Purpose**: Configure category-specific API credentials (multi-tenant mode)
 - **Grants access to**:
   - Category > Credentium® Category Settings page (`/local/credentium/category_settings.php`)
-  - Enable Credentium for entire category
+  - Switch Credentium on or off for an entire category, or let it follow its parent category
   - Configure category-specific API URL and API Key (encrypted)
   - Choose between global or custom API credentials
   - Pause all credential issuance for category
@@ -198,10 +199,8 @@ The plugin defines five capabilities to control access to different features.
   - Site Administration > Reports > Credentium® Report (`/local/credentium/index.php`)
   - View all credential issuance records across all courses
   - Filter by status (issued, failed, pending, retrying)
-  - Filter by course, user, date range
-  - Export reports
+  - Filter by course and user
   - Retry failed issuances
-  - Bulk process pending credentials
 - **Context**: System-level
 - **Default assignment**: Manager role
 - **Note**: Shows data from all courses site-wide
@@ -212,7 +211,6 @@ The plugin defines five capabilities to control access to different features.
   - View individual credential details (`/local/credentium/view.php`)
   - See credential status (issued, failed, pending)
   - View issuance date and credential ID
-  - Access external credential link (if available)
 - **Context**: User-level
 - **Default assignment**: User archetype (all authenticated users)
 - **Privacy**: Users can only view their own credentials, not others'
@@ -222,7 +220,7 @@ The plugin defines five capabilities to control access to different features.
 **By default, only site administrators and managers can configure the plugin:**
 
 - **Site Administrators** (site config capability): Full access to all plugin features
-- **Managers**: Can configure global settings, course settings, category settings, and view reports
+- **Managers**: Can configure course and category settings and view reports
 - **Teachers**: No access by default (cannot configure courses)
 - **All Users**: Can view their own issued credentials
 
@@ -261,25 +259,26 @@ The plugin includes a CLI script to automatically create a "Credentium Course Ma
 
 ```bash
 cd /path/to/moodle
-php local/credentium/cli/create_role.php
+php local/credentium/cli/create_role.php          # Moodle 4.5
+php public/local/credentium/cli/create_role.php   # Moodle 5.1 and later
 ```
 
 This creates a role with:
 - Short name: `credentiumcoursemanager`
 - Full name: `Credentium Course Manager`
 - Description: `Can configure digital credentials for courses`
-- Capability: `local/credentium:managecourse`
+- Capabilities: `local/credentium:managecourse` and `moodle/course:view` (to enter the course without being enrolled)
 - Assignable at: Course and Category levels
 
 **Option 2: Manual Creation via Web Interface**
 
 1. Go to: Site Administration > Users > Permissions > Define roles
 2. Click "Add a new role"
-3. Use existing role: "Teacher"
+3. Use no existing role and no archetype
 4. Set Short name: `credentiumcoursemanager`
 5. Set Custom full name: `Credentium Course Manager`
 6. Set Description: `Can configure digital credentials for courses`
-7. Grant only: `local/credentium:managecourse`
+7. Grant only: `local/credentium:managecourse` and `moodle/course:view`
 8. Save changes
 9. Set context levels: Check "Course" and "Category"
 
@@ -325,11 +324,11 @@ When **category mode** is enabled:
 **Requires:** `local/credentium:managecategory` capability
 **Availability:** Only when category mode is enabled
 
-- **Enable Credentium for this category**: Make Credentium available for courses in this category
+- **Credentium in this category**: *Same as the parent category* (the default; without one that has settings of its own, the global settings apply), *On, with its own settings*, or *Off*: its courses and subcategories issue nothing, whatever the parent category or the global settings say
 - **API Credentials Source**: Choose between global credentials or custom category-specific credentials
 - **API URL**: Category-specific Credentium® endpoint (when using custom credentials)
 - **API Key**: Category-specific authentication key (encrypted at rest)
-- **Pause all issuances**: Temporarily halt credential issuance without disabling
+- **Pause all issuances**: Temporarily halt credential issuance; courses completed meanwhile get their credential afterwards
 - **Rate limit**: Maximum credentials per hour (optional, prevents API abuse)
 
 ### Course Settings
@@ -339,11 +338,9 @@ When **category mode** is enabled:
 - **Enable Credentium for this course**: Turn on automatic credential issuance
 - **Credential Template**: Select template from available templates in Credentium®
   - Templates are fetched via API and cached for 1 hour
-  - Shows whether template requires grade or not
-  - Automatically determines if grade should be sent based on template
-- **Use category API credentials**: Always enabled in v2.0 (courses always inherit from category or global)
+- **Send grade**: Include the final course grade
 
-**Display:** Shows which category's credentials are being used with informative alert.
+**Display:** Shows which category's credentials are being used, or that the category is switched off.
 
 ## Database Schema
 
@@ -366,12 +363,12 @@ When **category mode** is enabled:
 
 1. **Process Pending Credentials** (`process_pending_credentials`):
    - Runs every 5 minutes
-   - Processes any pending or retrying credentials that may have been stuck
+   - Queues pending credentials, and retrying ones younger than 7 days, that have no task waiting
 
 2. **Clean Up Old Issuance Records** (`cleanup_old_issuances`):
    - Runs daily at 2:00 AM (server time)
    - Deletes records older than configured retention period
-   - Deletes records regardless of status, except those still waiting for approval
+   - Deletes records regardless of status, except those whose approval is not settled yet
    - Logs deletion count for audit trail
 
 ## Security
@@ -394,8 +391,9 @@ This plugin communicates with the **Credentium® API** (a paid third-party comme
 - Student email address
 - Student first name
 - Student last name
-- Course grade (percentage, if enabled)
+- Course grade (points of the course total, if enabled)
 - Credential template ID
+- The person identifier chosen in the plugin settings, if any
 
 **Purpose:** To create and issue a digital microcredential certificate
 
@@ -428,12 +426,15 @@ This plugin communicates with the **Credentium® API** (a paid third-party comme
 **Credentials not issued:**
 - Check if plugin is enabled globally
 - Check if course is enabled for Credentium
-- Check if category is paused
+- Check if category is paused or switched off
 - Review issuance report for error messages
 
 **Credential stays at "Awaiting approval":**
 - Someone with the right to approve has to decide in the Credentium® issuer panel; the report shows the deadline
 - The decision appears in Moodle after the next run of the claim status task (default: every 15 minutes)
+
+**The report says that Credentium® did not answer:**
+- The credential may or may not exist. Look for it in the Credentium® issuer panel first; use **Retry** only if it is not there
 
 **Grade not included:**
 - Template may not require grade

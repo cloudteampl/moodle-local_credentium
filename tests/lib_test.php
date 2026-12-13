@@ -25,6 +25,8 @@
 
 namespace local_credentium;
 
+use local_credentium\local\claimable;
+
 defined('MOODLE_INTERNAL') || die();
 
 global $CFG;
@@ -223,5 +225,107 @@ final class lib_test extends \advanced_testcase {
         $this->assertEquals($parent->id, $resolved->categoryid);
         $this->assertEquals('https://parent.credentium.com', $resolved->apiurl);
         $this->assertEquals('parent-key', $resolved->apikey);
+    }
+
+    /**
+     * A category that is switched off stops its courses, whatever lies above it.
+     *
+     * @param array $categories Enabled flags from the top category down; null = not configured.
+     * @param bool $issues Whether a course in the lowest category may issue.
+     * @dataProvider category_switch_provider
+     */
+    public function test_a_category_switched_off_stops_its_courses(array $categories, bool $issues): void {
+        $this->resetAfterTest();
+        set_config('enabled', 1, 'local_credentium');
+        set_config('categorymode', 1, 'local_credentium');
+        set_config('apiurl', 'https://global.example.com/api', 'local_credentium');
+        local_credentium_set_global_apikey('global-key');
+
+        $parent = 0;
+        foreach ($categories as $enabled) {
+            $category = $this->getDataGenerator()->create_category(['parent' => $parent]);
+            $parent = $category->id;
+            if ($enabled !== null) {
+                local_credentium_save_category_config((object) ['categoryid' => $category->id, 'enabled' => $enabled]);
+            }
+        }
+        $course = $this->getDataGenerator()->create_course(['category' => $parent]);
+        // Set up while category mode was still off.
+        local_credentium_save_course_config((object) [
+            'courseid' => $course->id,
+            'enabled' => 1,
+            'templateid' => 'tmpl-1',
+            'sendgrade' => 0,
+            'inherit_category' => 1,
+        ]);
+
+        $this->assertSame($issues, local_credentium_resolve_course_config($course->id) !== null);
+
+        // What was issued before can still be tracked and claimed.
+        \local_credentium\local\claim_config::reset_cache();
+        $this->assertNotNull(\local_credentium\local\claim_config::for_row((object) ['courseid' => $course->id]));
+    }
+
+    /**
+     * Category trees and whether the course at the bottom may issue.
+     *
+     * @return array
+     */
+    public static function category_switch_provider(): array {
+        return [
+            'nothing configured' => [[null], true],
+            'on' => [[1], true],
+            'off' => [[0], false],
+            'off above, not configured below' => [[0, null], false],
+            'off above, on below' => [[0, 1], true],
+            'on above, off below' => [[1, 0], false],
+        ];
+    }
+
+    public function test_a_deleted_category_does_not_leave_its_key_behind(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $unused = $this->getDataGenerator()->create_category();
+        $used = $this->getDataGenerator()->create_category();
+        foreach ([$unused, $used] as $category) {
+            local_credentium_save_category_config((object) [
+                'categoryid' => $category->id,
+                'enabled' => 1,
+                'apiurl' => 'https://tenant.example.com/api',
+                'apikey' => 'tenant.key',
+            ]);
+        }
+        $DB->insert_record('local_credentium_issuances', (object) [
+            'userid' => 2,
+            'courseid' => 1,
+            'categoryid' => $used->id,
+            'templateid' => 'tmpl-1',
+            'status' => 'issued',
+            'timecreated' => time(),
+            'timemodified' => time(),
+        ]);
+
+        $unused->delete_full(false);
+        $used->delete_full(false);
+
+        $this->assertFalse(local_credentium_get_category_config($unused->id));
+        // Learners can still claim what was issued with this one.
+        $this->assertSame('tenant.key', local_credentium_get_category_config($used->id)->apikey);
+
+        // As long as the plugin follows a credential, also without its issuance.
+        claimable::record_candidate(2, 'rq-1', null, 1);
+        claimable::remember_key($DB->get_record(claimable::TABLE, ['credentialkey' => 'rq-1']), (int) $used->id);
+        $DB->delete_records('local_credentium_issuances');
+        $cleanup = static function (): void {
+            ob_start();
+            (new \local_credentium\task\cleanup_old_issuances())->execute();
+            ob_end_clean();
+        };
+        $cleanup();
+        $this->assertSame('tenant.key', local_credentium_get_category_config($used->id)->apikey);
+
+        $DB->delete_records(claimable::TABLE);
+        $cleanup();
+        $this->assertFalse(local_credentium_get_category_config($used->id));
     }
 }

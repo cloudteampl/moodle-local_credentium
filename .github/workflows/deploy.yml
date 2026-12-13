@@ -19,7 +19,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Read release from version.php
         id: version
@@ -51,7 +51,7 @@ jobs:
           ./deploy.sh
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: credentium-plugin-${{ steps.version.outputs.release }}
           path: |
@@ -60,39 +60,37 @@ jobs:
             dist/*.md5
           retention-days: 90
 
+      # GitHub's own CLI, so that no third-party action runs with write access to releases.
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/*.zip
-            dist/*.sha256
-            dist/*.md5
-          draft: false
-          prerelease: false
-          generate_release_notes: true
-          body: |
-            ## Credentium® Moodle Plugin v${{ steps.version.outputs.release }}
-
-            **Copyright © 2025 CloudTeam Sp. z o.o.**
-
-            ### Installation
-
-            1. Download the ZIP file below.
-            2. In Moodle: Site Administration > Plugins > Install plugins > upload the ZIP.
-            3. Or extract it to `{moodle_root}/local/credentium/`.
-            4. Visit Site Administration > Notifications to complete installation.
-
-            ### Checksums
-
-            Verify file integrity using the SHA256 or MD5 checksum files provided below.
-
-            ### License
-
-            GNU GPL v3 or later.
-
-            ---
-
-            Credentium® is a registered trademark.
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<EOF
+          ## Credentium® Moodle Plugin $TAG
+
+          **Copyright © 2025 CloudTeam Sp. z o.o.**
+
+          ### Installation
+
+          1. Download the ZIP file below.
+          2. In Moodle: Site Administration > Plugins > Install plugins > upload the ZIP.
+          3. Or extract it to \`{moodle_root}/local/credentium/\` (Moodle 4.5) or
+             \`{moodle_root}/public/local/credentium/\` (Moodle 5.1 and later).
+          4. Visit Site Administration > Notifications to complete installation.
+
+          ### Checksums
+
+          Verify file integrity using the SHA256 or MD5 checksum files provided below.
+
+          ### License
+
+          GNU GPL v3 or later.
+
+          ---
+
+          Credentium® is a registered trademark.
+          EOF
+          gh release create "$TAG" dist/*.zip dist/*.sha256 dist/*.md5 \
+            --verify-tag --title "$TAG" --notes-file notes.md --generate-notes

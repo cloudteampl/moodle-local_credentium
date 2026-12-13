@@ -25,9 +25,15 @@
 namespace local_credentium\task;
 
 /**
- * Scheduled task to process pending credentials.
+ * Scheduled task that gives a new adhoc task to pending credentials that lost theirs.
  */
 class process_pending_credentials extends \core\task\scheduled_task {
+    /** @var int How many credentials to queue per run. */
+    private const MAX_PER_RUN = 50;
+
+    /** @var int How long an interrupted retry is picked up again by itself, in seconds. */
+    private const RETRY_AGE = 7 * DAYSECS;
+
     /**
      * Get the name of the task.
      *
@@ -41,40 +47,39 @@ class process_pending_credentials extends \core\task\scheduled_task {
      * Execute the task.
      */
     public function execute() {
-        global $DB;
+        global $CFG, $DB;
+        require_once($CFG->dirroot . '/local/credentium/lib.php');
+        local_credentium_reload_config();
 
         if (!get_config('local_credentium', 'enabled')) {
             mtrace('Credentium integration is disabled.');
             return;
         }
 
-        // Get pending credentials (limit to prevent timeout)
-        // Only fetch required columns for better performance.
-        $pendingissuances = $DB->get_records(
+        // Every issuance gets its task when it is created, and each retry when it is due. This
+        // is for those that lost it. A retry nobody has looked at for weeks is left to an
+        // administrator, who may have issued the credential by hand since.
+        $queued = issue_credential::queued();
+        $issuances = $DB->get_recordset_select(
             'local_credentium_issuances',
-            ['status' => 'pending'],
+            'status = :pending OR (status = :retrying AND timemodified > :since)',
+            ['pending' => 'pending', 'retrying' => 'retrying', 'since' => time() - self::RETRY_AGE],
             'timecreated ASC',
-            'id, userid, courseid',
-            0,
-            50
+            'id, userid, courseid'
         );
-
-        if (empty($pendingissuances)) {
-            mtrace('No pending credentials to process.');
-            return;
-        }
-
-        mtrace('Processing ' . count($pendingissuances) . ' pending credential(s)...');
-
-        foreach ($pendingissuances as $issuance) {
-            // Queue an ad-hoc task for each pending credential.
-            $task = new issue_credential();
-            $task->set_custom_data(['issuanceid' => $issuance->id]);
-            \core\task\manager::queue_adhoc_task($task);
-
+        $count = 0;
+        foreach ($issuances as $issuance) {
+            if (isset($queued[(int) $issuance->id])) {
+                continue;
+            }
+            issue_credential::insert_task((int) $issuance->id, 0);
             mtrace("Queued credential issuance for user {$issuance->userid} in course {$issuance->courseid}");
+            if (++$count >= self::MAX_PER_RUN) {
+                break;
+            }
         }
+        $issuances->close();
 
-        mtrace('Finished queueing pending credentials.');
+        mtrace("Finished: {$count} credential(s) had no task waiting.");
     }
 }

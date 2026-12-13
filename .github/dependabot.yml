@@ -1,0 +1,13 @@
+# The plugin itself bundles no third-party code; what can go out of date is the build.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    # A fresh release gets time to be found malicious or broken before it is proposed.
+    cooldown:
+      default-days: 14
+    groups:
+      actions:
+        patterns: ['*']

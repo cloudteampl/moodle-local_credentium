@@ -61,8 +61,7 @@ if (!local_credentium_claim_enabled()) {
     try {
         // Category mode may issue this credential with credentials that differ
         // from the global ones, so resolve them the same way the sync task does.
-        $courseid = isset($row->courseid) && $row->courseid !== null ? (int) $row->courseid : null;
-        $client = claim_client::for_course($courseid);
+        $client = claim_client::for_row($row);
         if (!$client->is_configured()) {
             $message = get_string('claim_error', 'local_credentium');
             $messagetype = \core\output\notification::NOTIFY_ERROR;

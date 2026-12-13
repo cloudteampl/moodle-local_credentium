@@ -31,37 +31,39 @@ require_once($CFG->libdir . '/clilib.php');
 $existingrole = $DB->get_record('role', ['shortname' => 'credentiumcoursemanager']);
 
 if ($existingrole) {
-    cli_writeln("Role 'Credentium Course Manager' already exists (ID: {$existingrole->id})");
-    exit(0);
+    $roleid = $existingrole->id;
+    cli_writeln("Role 'Credentium Course Manager' already exists (ID: {$roleid}); checking its capabilities.");
+    if ($existingrole->archetype === 'editingteacher') {
+        // Set by earlier versions of this script.
+        $DB->set_field('role', 'archetype', '', ['id' => $roleid]);
+        cli_writeln('Removed its teacher archetype.');
+    }
+} else {
+    cli_writeln("Creating 'Credentium Course Manager' role...");
+
+    // No archetype: with that of a teacher it would be given a teacher's capabilities
+    // whenever Moodle or a plugin adds new ones.
+    $roleid = create_role(
+        get_string('credentiumcoursemanager', 'local_credentium'),
+        'credentiumcoursemanager',
+        get_string('credentiumcoursemanager_desc', 'local_credentium')
+    );
+    if (!$roleid) {
+        cli_error("Failed to create role!");
+    }
+    cli_writeln("Role created with ID: {$roleid}");
+
+    set_role_contextlevels($roleid, [CONTEXT_COURSE, CONTEXT_COURSECAT]);
+    cli_writeln("Set context levels: COURSE and COURSECAT");
 }
 
-cli_writeln("Creating 'Credentium Course Manager' role...");
-
-// Create the role.
-$roleid = create_role(
-    get_string('credentiumcoursemanager', 'local_credentium'),
-    'credentiumcoursemanager',
-    get_string('credentiumcoursemanager_desc', 'local_credentium'),
-    'editingteacher'
-);
-
-if (!$roleid) {
-    cli_error("Failed to create role!");
+// The settings page is inside the course, which its holder need not be enrolled in.
+foreach (['local/credentium:managecourse', 'moodle/course:view'] as $capability) {
+    assign_capability($capability, CAP_ALLOW, $roleid, context_system::instance()->id, true);
+    cli_writeln("Assigned capability: {$capability}");
 }
 
-cli_writeln("Role created with ID: {$roleid}");
-
-// Set context levels where this role can be assigned.
-set_role_contextlevels($roleid, [CONTEXT_COURSE, CONTEXT_COURSECAT]);
-cli_writeln("Set context levels: COURSE and COURSECAT");
-
-// Assign Credentium-specific capability to this role.
-assign_capability('local/credentium:managecourse', CAP_ALLOW, $roleid, context_system::instance()->id);
-cli_writeln("Assigned capability: local/credentium:managecourse");
-
-cli_writeln("\nSuccess! Role 'Credentium Course Manager' has been created.");
-cli_writeln("You can now assign this role to users at course or category level.");
-cli_writeln("\nTo assign:");
+cli_writeln("\nYou can now assign the role to users at course or category level:");
 cli_writeln("  - Course level: Course > Participants > Assign roles > Credentium Course Manager");
 cli_writeln("  - Category level: Category > Assign roles > Credentium Course Manager");
 

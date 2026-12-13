@@ -117,6 +117,7 @@ class sync_claim_status extends \core\task\scheduled_task {
     public function execute() {
         require_once(__DIR__ . '/../../lib.php');
 
+        local_credentium_reload_config();
         claim_config::reset_cache();
 
         $this->approvalsonly = !local_credentium_claim_enabled();
@@ -216,11 +217,22 @@ class sync_claim_status extends \core\task\scheduled_task {
         }
 
         $groups = [];
+        // Credentials not tried yet, and those tried last, by row id.
+        $candidates = [];
+        $asked = [];
+        $ask = static function (\stdClass $row) use (&$groups, &$candidates, &$asked): void {
+            $asked[$row->id] = array_key_first($candidates[$row->id]);
+            $config = $candidates[$row->id][$asked[$row->id]];
+            unset($candidates[$row->id][$asked[$row->id]]);
+            $groupkey = sha1($config->apiurl . "\0" . $config->apikey);
+            $groups[$groupkey] ??= ['config' => $config, 'rows' => []];
+            $groups[$groupkey]['rows'][] = $row;
+        };
         $unresolved = 0;
         $unresolvedids = [];
         foreach ($rows as $row) {
-            $config = $this->resolve_config($row);
-            if ($config === null) {
+            $candidates[$row->id] = $this->candidates($row);
+            if (empty($candidates[$row->id])) {
                 $unresolved++;
                 // Stamp these too: without it, a credential that can never resolve
                 // credentials (deleted course, unconfigured category, no global
@@ -229,11 +241,7 @@ class sync_claim_status extends \core\task\scheduled_task {
                 $unresolvedids[] = (int) $row->id;
                 continue;
             }
-            $groupkey = sha1($config->apiurl . "\0" . $config->apikey);
-            if (!isset($groups[$groupkey])) {
-                $groups[$groupkey] = ['config' => $config, 'rows' => []];
-            }
-            $groups[$groupkey]['rows'][] = $row;
+            $ask($row);
         }
         claimable::mark_checked($unresolvedids);
 
@@ -245,6 +253,7 @@ class sync_claim_status extends \core\task\scheduled_task {
         $notifyfailedtotal = 0;
         $error = null;
         $errorkind = null;
+        $refusal = null;
 
         // Once the service, the rate limit, or the route to it has demonstrably failed,
         // retrying each remaining group repeats a wait we already know the outcome of.
@@ -254,7 +263,8 @@ class sync_claim_status extends \core\task\scheduled_task {
         $degraded = false;
         $deadline = microtime(true) + self::POLL_BUDGET;
 
-        foreach ($groups as $group) {
+        // Not a foreach: a row that one organisation does not know joins the group of the next.
+        while ($group = array_shift($groups)) {
             if (microtime(true) >= $deadline) {
                 // Out of budget. These rows are deliberately left unstamped: their older
                 // timechecked puts them at the head of the next run's queue.
@@ -285,12 +295,22 @@ class sync_claim_status extends \core\task\scheduled_task {
             // which sent admins to check their API key during a Credentium outage.
             $noanswer = array_fill_keys($client->get_last_unanswered_ids(), true);
 
+            $settledbefore = $polled;
             $unreported = [];
             $notified = 0;
             $notifyfailed = 0;
+            $refused = $client->last_error_was_auth();
             foreach ($group['rows'] as $row) {
+                $known = isset($statuses[$row->credentialkey]);
+                $unknown = !$known && ($refused || !isset($noanswer[$row->credentialkey]));
+                if ($unknown && !empty($candidates[$row->id])) {
+                    // Then it was requested with other credentials.
+                    $ask($row);
+                    continue;
+                }
                 $polled++;
-                if (isset($statuses[$row->credentialkey])) {
+                if ($known) {
+                    claimable::remember_key($row, $asked[$row->id]);
                     $becameready = claimable::apply_snapshot($row, $statuses[$row->credentialkey]);
                     if ($becameready && !$this->approvalsonly) {
                         // Best-effort push; a failure is counted so the report can flag it.
@@ -320,12 +340,21 @@ class sync_claim_status extends \core\task\scheduled_task {
             // Stamp the ones the API stayed silent about so the poll queue keeps moving.
             claimable::mark_checked($unreported);
 
-            if ($error === null) {
+            if ($polled === $settledbefore) {
+                // Each of these credentials is yet to be asked about with another key. That this
+                // one was refused matters only if none of those knows them either.
+                $refusal ??= $client->get_last_error();
+            } else if ($error === null) {
                 // The kind must travel with the message it describes, or a later group's
                 // success would leave the report advising on the wrong kind of failure.
                 $error = $client->get_last_error();
                 $errorkind = $client->get_last_failure_kind();
             }
+        }
+
+        if ($error === null && $refusal !== null && $unmatched > 0) {
+            $error = $refusal;
+            $errorkind = claim_client::FAIL_AUTH;
         }
 
         mtrace('Polled ' . $polled . ' credential(s); updated ' . $updated . '.');
@@ -358,18 +387,18 @@ class sync_claim_status extends \core\task\scheduled_task {
     }
 
     /**
-     * Credentials that apply to one tracked credential.
+     * Credentials that one tracked credential may have been requested with.
      *
      * @param \stdClass $row Tracking row.
-     * @return \stdClass|null {apiurl, apikey}, or null when nothing is configured.
+     * @return \stdClass[] {apiurl, apikey}, see {@see claim_config::candidates()}.
      */
-    protected function resolve_config(\stdClass $row): ?\stdClass {
+    protected function candidates(\stdClass $row): array {
         if ($this->client !== null) {
             // A client was injected (tests): the credentials are irrelevant but a group
             // key is still needed, so return a stable placeholder.
-            return (object) ['apiurl' => 'injected', 'apikey' => 'injected'];
+            return [(object) ['apiurl' => 'injected', 'apikey' => 'injected']];
         }
-        return claim_config::for_course(isset($row->courseid) ? (int) $row->courseid : null);
+        return claim_config::candidates($row);
     }
 
     /**

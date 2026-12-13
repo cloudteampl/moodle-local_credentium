@@ -24,31 +24,29 @@
 
 defined('MOODLE_INTERNAL') || die();
 
-if ($hassiteconfig) {
-    // Use external page instead of admin_settingpage for better UI consistency with category settings.
-    $settings = new admin_externalpage(
-        'local_credentium',
-        get_string('pluginname', 'local_credentium'),
-        new moodle_url('/local/credentium/admin_settings.php'),
-        'moodle/site:config'
-    );
-
-    // Add the settings page to the 'Local plugins' category.
-    $ADMIN->add('localplugins', $settings);
-
-    // Also add the report pages to the admin tree.
-    if (isset($ADMIN)) {
-        $ADMIN->add('reports', new admin_externalpage(
-            'local_credentium_report',
-            get_string('report', 'local_credentium'),
-            new moodle_url('/local/credentium/index.php'),
-            'local/credentium:viewreports'
-        ));
-        $ADMIN->add('reports', new admin_externalpage(
-            'local_credentium_claimreport',
-            get_string('claimreport', 'local_credentium'),
-            new moodle_url('/local/credentium/claimreport.php'),
-            'local/credentium:viewreports'
-        ));
-    }
+// Not only for site administrators: each page checks its own capability.
+// Moodle 4.5 has this category for site administrators only.
+if (!$ADMIN->locate('localplugins')) {
+    $ADMIN->add('modules', new admin_category('localplugins', new lang_string('localplugins')));
 }
+$ADMIN->add('localplugins', new admin_externalpage(
+    'local_credentium',
+    get_string('pluginname', 'local_credentium'),
+    new moodle_url('/local/credentium/admin_settings.php'),
+    'local/credentium:manage'
+));
+$ADMIN->add('reports', new admin_externalpage(
+    'local_credentium_report',
+    get_string('report', 'local_credentium'),
+    new moodle_url('/local/credentium/index.php'),
+    'local/credentium:viewreports'
+));
+$ADMIN->add('reports', new admin_externalpage(
+    'local_credentium_claimreport',
+    get_string('claimreport', 'local_credentium'),
+    new moodle_url('/local/credentium/claimreport.php'),
+    'local/credentium:viewreports'
+));
+
+// A page of its own instead of an admin_settingpage, so there is nothing for Moodle to add.
+$settings = null;

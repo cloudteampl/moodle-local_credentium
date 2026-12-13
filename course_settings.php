@@ -26,6 +26,8 @@ require_once(__DIR__ . '/../../config.php');
 require_once($CFG->libdir . '/formslib.php');
 require_once(__DIR__ . '/lib.php');
 
+use local_credentium\local\settings;
+
 $courseid = required_param('id', PARAM_INT);
 $action = optional_param('action', '', PARAM_ALPHA);
 
@@ -38,7 +40,7 @@ require_capability('local/credentium:managecourse', $context);
 $PAGE->set_url('/local/credentium/course_settings.php', ['id' => $courseid]);
 $PAGE->set_context($context);
 $PAGE->set_title(get_string('coursesettings', 'local_credentium'));
-$PAGE->set_heading($course->fullname);
+$PAGE->set_heading(format_string($course->fullname, true, ['context' => $context]));
 $PAGE->navbar->add(get_string('coursesettings', 'local_credentium'));
 
 // Check if plugin is enabled globally.
@@ -53,6 +55,9 @@ if (!get_config('local_credentium', 'enabled')) {
  * Course settings form.
  */
 class local_credentium_course_settings_form extends moodleform {
+    /** @var string|null Why the templates could not be loaded, null when they were. */
+    private $templateserror = null;
+
     /**
      * Form definition.
      *
@@ -68,23 +73,14 @@ class local_credentium_course_settings_form extends moodleform {
         $mform->addElement('checkbox', 'enabled', get_string('courseenabled', 'local_credentium'));
         $mform->addHelpButton('enabled', 'courseenabled', 'local_credentium');
 
-        // Category inheritance (only show if category mode is enabled).
+        // Which category configuration will be used.
         if (get_config('local_credentium', 'categorymode')) {
-            $mform->addElement('checkbox', 'inherit_category', get_string('inherit_category', 'local_credentium'));
-            $mform->addHelpButton('inherit_category', 'inherit_category', 'local_credentium');
-            $mform->setDefault('inherit_category', 1);
-            $mform->disabledIf('inherit_category', 'enabled', 'notchecked');
-
-            // Show which category configuration will be used.
-            $categoryinfo = $this->get_category_info($courseid);
-            if ($categoryinfo) {
-                $mform->addElement(
-                    'static',
-                    'categoryinfo',
-                    get_string('categoryinfo', 'local_credentium'),
-                    '<div class="alert alert-info">' . $categoryinfo . '</div>'
-                );
-            }
+            $mform->addElement(
+                'static',
+                'categoryinfo',
+                get_string('categoryinfo', 'local_credentium'),
+                $this->get_category_info($courseid)
+            );
         }
 
         // Get templates from API or cache.
@@ -95,20 +91,36 @@ class local_credentium_course_settings_form extends moodleform {
             $assessmentcount = $template->learningAssessmentCount ?? 0;
             if ($assessmentcount > 1) {
                 // Mark as unsupported but still show (so admin knows it exists).
-                $templateoptions[$template->id] = $template->title . ' ' .
+                $templateoptions[$template->id] = s($template->title) . ' ' .
                     get_string('template_unsupported_suffix', 'local_credentium');
                 $unsupportedtemplates[$template->id] = $assessmentcount;
             } else {
-                $templateoptions[$template->id] = $template->title;
+                $templateoptions[$template->id] = s($template->title);
             }
         }
-        // Store for use in validation.
-        $this->unsupportedtemplates = $unsupportedtemplates;
 
         local_credentium_log('Templates loaded for course form', [
             'count' => count($templates),
             'unsupported' => count($unsupportedtemplates),
         ]);
+
+        $currentconfig = local_credentium_get_course_config($courseid);
+        if ($this->templateserror !== null) {
+            // Say so, and keep the template in use: the list would otherwise look as if there
+            // were no templates, and saving the form would take this one for removed.
+            $mform->addElement(
+                'static',
+                'templateserror',
+                '',
+                html_writer::div(
+                    get_string('templatesnotloaded', 'local_credentium', s($this->templateserror)),
+                    'alert alert-warning'
+                )
+            );
+            if (!empty($currentconfig->templateid)) {
+                $templateoptions[$currentconfig->templateid] = s($currentconfig->templateid);
+            }
+        }
 
         // Template selection.
         $mform->addElement('select', 'templateid', get_string('credentialtemplate', 'local_credentium'), $templateoptions);
@@ -116,7 +128,6 @@ class local_credentium_course_settings_form extends moodleform {
         $mform->disabledIf('templateid', 'enabled', 'notchecked');
 
         // Show warning if currently selected template is unsupported.
-        $currentconfig = local_credentium_get_course_config($courseid);
         if ($currentconfig && !empty($currentconfig->templateid) && isset($unsupportedtemplates[$currentconfig->templateid])) {
             $assessmentcount = $unsupportedtemplates[$currentconfig->templateid];
             $mform->addElement(
@@ -158,10 +169,6 @@ class local_credentium_course_settings_form extends moodleform {
         );
         $mform->addHelpButton('issuanceinfo', 'issuanceinfo', 'local_credentium');
 
-        // Hidden elements.
-        $mform->addElement('hidden', 'courseid', $courseid);
-        $mform->setType('courseid', PARAM_INT);
-
         // Buttons.
         $this->add_action_buttons();
     }
@@ -170,26 +177,28 @@ class local_credentium_course_settings_form extends moodleform {
      * Get category information to display.
      *
      * @param int $courseid The course ID
-     * @return string|null Category information HTML or null
+     * @return string Category information HTML
      */
     private function get_category_info($courseid) {
         global $DB;
 
-        $course = $DB->get_record('course', ['id' => $courseid], 'id, category', MUST_EXIST);
-        if (empty($course->category)) {
-            return get_string('categoryinfo_global', 'local_credentium');
+        $config = local_credentium_resolve_category_config($courseid);
+        $global = html_writer::div(get_string('categoryinfo_global', 'local_credentium'), 'alert alert-info');
+        if (empty($config->categoryid)) {
+            return $global;
         }
 
-        // Get the category configuration that will be used.
-        $categoryconfig = local_credentium_resolve_category_config($courseid);
-
-        if ($categoryconfig && !empty($categoryconfig->categoryid)) {
-            $category = $DB->get_record('course_categories', ['id' => $categoryconfig->categoryid], 'name');
-            $categoryname = $category ? $category->name : get_string('unknowncategory', 'local_credentium');
-            return get_string('categoryinfo_inherited', 'local_credentium', $categoryname);
-        } else {
-            return get_string('categoryinfo_global', 'local_credentium');
+        $name = $DB->get_field('course_categories', 'name', ['id' => $config->categoryid]);
+        $name = $name === false ? get_string('unknowncategory', 'local_credentium') : format_string($name);
+        if (empty($config->enabled)) {
+            $heading = html_writer::tag('strong', get_string('category_credentium_disabled_heading', 'local_credentium'));
+            $text = get_string('category_credentium_disabled', 'local_credentium', $name);
+            return html_writer::div($heading . html_writer::empty_tag('br') . $text, 'alert alert-warning');
         }
+        if (empty($config->keycategoryid)) {
+            return $global;
+        }
+        return html_writer::div(get_string('categoryinfo_inherited', 'local_credentium', $name), 'alert alert-info');
     }
 
     /**
@@ -218,7 +227,7 @@ class local_credentium_course_settings_form extends moodleform {
             return $templates;
         } catch (Exception $e) {
             local_credentium_log('API get_templates() failed', ['error' => $e->getMessage()]);
-            // Return empty array if API fails.
+            $this->templateserror = $e->getMessage();
             return [];
         }
     }
@@ -282,7 +291,7 @@ if ($action === 'refreshtemplates') {
     } catch (Exception $e) {
         redirect(
             new moodle_url('/local/credentium/course_settings.php', ['id' => $courseid]),
-            get_string('error:issuancefailed', 'local_credentium', $e->getMessage()),
+            get_string('templatesnotloaded', 'local_credentium', s($e->getMessage())),
             null,
             \core\output\notification::NOTIFY_ERROR
         );
@@ -313,24 +322,7 @@ if ($mform->is_cancelled()) {
 } else if ($data = $mform->get_data()) {
     local_credentium_log('Form data received for course', ['courseid' => $courseid]);
 
-    // Prepare config object.
-    $config = new stdClass();
-    $config->courseid = $data->courseid ?? $courseid; // Use form data courseid, fallback to URL param.
-    $config->enabled = !empty($data->enabled) ? 1 : 0;
-    $config->templateid = !empty($data->templateid) ? $data->templateid : null;
-    $config->sendgrade = !empty($data->sendgrade) ? 1 : 0;
-    $config->mingrade = null; // Not used anymore, but kept for DB compatibility.
-    $config->issuancetrigger = 'completion'; // Always use completion trigger.
-    $config->inherit_category = isset($data->inherit_category) ? (int)$data->inherit_category : 1; // Default to 1.
-
-    // Save config.
-    $success = local_credentium_save_course_config($config);
-
-    local_credentium_log('Course config saved', [
-        'courseid' => $courseid,
-        'success' => $success,
-        'enabled' => $config->enabled,
-    ]);
+    settings::save_course($courseid, $data);
 
     // Redirect with success message.
     redirect(

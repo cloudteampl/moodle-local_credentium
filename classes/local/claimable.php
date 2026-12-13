@@ -52,6 +52,9 @@ class claimable {
     /** @var string Remote status: unclassifiable. */
     public const STATUS_UNKNOWN = 'unknown';
 
+    /** @var int How long after a credential was requested its failure is followed, in seconds. */
+    private const FAILED_FOLLOWED = 90 * DAYSECS;
+
     /**
      * Cached count of banner-worthy credentials for a user.
      *
@@ -221,8 +224,13 @@ class claimable {
      */
     private static function visible_sql(): array {
         return [
-            '(remotestatus <> :failed OR approvalstate = :rejected OR approvalstate = :expired)',
-            ['failed' => self::STATUS_FAILED, 'rejected' => approval::REJECTED, 'expired' => approval::EXPIRED],
+            '(remotestatus <> :failed OR approvalstate = :rejected OR approvalstate = :expired OR approvalstate = :closed)',
+            [
+                'failed' => self::STATUS_FAILED,
+                'rejected' => approval::REJECTED,
+                'expired' => approval::EXPIRED,
+                'closed' => approval::CLOSED,
+            ],
         ];
     }
 
@@ -238,7 +246,9 @@ class claimable {
             if ($state === approval::REJECTED) {
                 return approval::ISSUANCE_REJECTED;
             }
-            return $state === approval::EXPIRED ? approval::ISSUANCE_EXPIRED : self::STATUS_FAILED;
+            return in_array($state, [approval::EXPIRED, approval::CLOSED], true)
+                ? approval::ISSUANCE_EXPIRED
+                : self::STATUS_FAILED;
         }
         if ($row->remotestatus === self::STATUS_PROCESSING && $state === approval::PENDING) {
             return approval::ISSUANCE_AWAITING;
@@ -262,8 +272,9 @@ class claimable {
     /**
      * Condition for rows whose remote status can still change.
      *
-     * Claimed and failed are final, with one exception: a request whose approval expired
-     * counts as failed, yet can be restored in Credentium for a while.
+     * Only "claimed" is final. Credentium retries a failed credential under the same id, by
+     * itself or when somebody asks it to, so a failure is followed for a while. One without
+     * approval is final, unless it expired and can still be restored.
      *
      * @param bool $approvalsonly Only rows that depend on an approval.
      * @return array [string $sql, array $params]
@@ -274,8 +285,17 @@ class claimable {
             return [$sql, $params];
         }
         return [
-            "((remotestatus <> :claimed AND remotestatus <> :failed) OR $sql)",
-            $params + ['claimed' => self::STATUS_CLAIMED, 'failed' => self::STATUS_FAILED],
+            "(remotestatus NOT IN (:claimed, :failed)
+                OR (remotestatus = :failedlately AND timecreated > :failedsince
+                    AND (approvalstate IS NULL OR approvalstate = :approved))
+                OR $sql)",
+            $params + [
+                'claimed' => self::STATUS_CLAIMED,
+                'failed' => self::STATUS_FAILED,
+                'failedlately' => self::STATUS_FAILED,
+                'failedsince' => time() - self::FAILED_FOLLOWED,
+                'approved' => approval::APPROVED,
+            ],
         ];
     }
 
@@ -316,11 +336,15 @@ class claimable {
             return false;
         }
         $now = time();
+        $keycategoryid = $issuanceid === null
+            ? false
+            : $DB->get_field('local_credentium_issuances', 'keycategoryid', ['id' => $issuanceid]);
         $record = (object) [
             'userid' => $userid,
             'credentialkey' => $credentialkey,
             'issuanceid' => $issuanceid,
             'courseid' => $courseid,
+            'keycategoryid' => $keycategoryid === false ? null : $keycategoryid,
             'remotestatus' => self::STATUS_PROCESSING,
             'approvalstate' => $approval->state ?? null,
             'approvalexpires' => $approval->expires ?? null,
@@ -352,33 +376,47 @@ class claimable {
     }
 
     /**
-     * Forget requests of an issuance that were not approved, once it was sent again.
+     * Remember which credentials Credentium recognised a request with.
      *
-     * The learner would otherwise see the same course twice: refused, and waiting.
+     * @param \stdClass $row Tracking row; brought up to date for the caller.
+     * @param int $categoryid Category whose credentials they are, 0 for the global ones.
+     * @return void
+     */
+    public static function remember_key(\stdClass $row, int $categoryid): void {
+        global $DB;
+        if (isset($row->keycategoryid) && (int) $row->keycategoryid === $categoryid) {
+            return;
+        }
+        $DB->set_field(self::TABLE, 'keycategoryid', $categoryid, ['id' => $row->id]);
+        $row->keycategoryid = $categoryid;
+    }
+
+    /**
+     * Forget a learner's requests that were not approved, once another one replaced them.
      *
-     * @param int $issuanceid Source issuance.
+     * The learner would otherwise see the same course twice: refused, and waiting. Only
+     * settled requests go: one that can still be restored has to be followed.
+     *
+     * @param int $userid User id.
+     * @param int $courseid Course the requests were for.
      * @param string $currentkey The issueRequestId that replaced them.
      * @return void
      */
-    public static function forget_refused(int $issuanceid, string $currentkey): void {
+    public static function forget_refused(int $userid, int $courseid, string $currentkey): void {
         global $DB;
-        $rows = $DB->get_records_select(
+        $DB->delete_records_select(
             self::TABLE,
-            'issuanceid = :issuanceid AND credentialkey <> :current
-                AND (approvalstate = :rejected OR approvalstate = :expired)',
+            'userid = :userid AND courseid = :courseid AND credentialkey <> :current
+                AND (approvalstate = :rejected OR approvalstate = :closed)',
             [
-                'issuanceid' => $issuanceid,
+                'userid' => $userid,
+                'courseid' => $courseid,
                 'current' => $currentkey,
                 'rejected' => approval::REJECTED,
-                'expired' => approval::EXPIRED,
-            ],
-            '',
-            'id, userid'
+                'closed' => approval::CLOSED,
+            ]
         );
-        foreach ($rows as $row) {
-            $DB->delete_records(self::TABLE, ['id' => $row->id]);
-            self::purge_cache((int) $row->userid);
-        }
+        self::purge_cache($userid);
     }
 
     /**
@@ -389,8 +427,11 @@ class claimable {
      * @return bool As {@see self::apply_remote_status()}.
      */
     public static function apply_snapshot(\stdClass $row, \stdClass $snapshot): bool {
-        if (!approval::apply($row, $snapshot->approval ?? null)) {
-            // Out of date, or being stored by another process right now.
+        $approval = $snapshot->approval ?? null;
+        $applied = approval::apply($row, $approval);
+        if (!$applied || ($approval !== null && $approval->state !== approval::APPROVED)) {
+            // Either the answer is out of date, or the approval settled the status as well.
+            // Writing "failed" from here could bury a request restored in the meantime.
             self::mark_checked([(int) $row->id]);
             return false;
         }
@@ -472,10 +513,10 @@ class claimable {
                 return false;
             }
             self::write_status($row, $normalized, $current !== $normalized);
-            if (!in_array($current, [self::STATUS_PROCESSING, self::STATUS_UNKNOWN], true)) {
+            if (!in_array($current, [self::STATUS_PROCESSING, self::STATUS_UNKNOWN, self::STATUS_FAILED], true)) {
                 // Not an upward transition from a pre-issued state: a fresh read of
                 // "issued" means a concurrent writer beat us to the moment, and
-                // "claimed"/"failed" mean the moment has already passed.
+                // "claimed" means the moment has already passed.
                 return false;
             }
             // One residual window remains: a lock-free terminal write can land
@@ -575,9 +616,10 @@ class claimable {
     /**
      * The states a given status must never overwrite.
      *
-     * Progression rank: processing/unknown (0) < issued (1) < claimed/failed (2).
-     * A write may keep or advance the rank, never lower it; the two terminal
-     * states may replace each other, since the remote is the source of truth.
+     * Progression rank: processing/unknown (0) < issued (1) < claimed (2). A write may keep
+     * or advance the rank, never lower it. A failure stands outside of it: it can follow
+     * anything but a claim, and anything can follow it. If a late answer stores one by
+     * mistake, the next check corrects that.
      *
      * @param string $status Normalised status about to be written.
      * @return string[] Statuses that outrank it.
@@ -588,9 +630,8 @@ class claimable {
             self::STATUS_UNKNOWN => 0,
             self::STATUS_ISSUED => 1,
             self::STATUS_CLAIMED => 2,
-            self::STATUS_FAILED => 2,
         ];
-        $own = $rank[$status] ?? 0;
+        $own = $status === self::STATUS_FAILED ? 1 : ($rank[$status] ?? 0);
         return array_keys(array_filter($rank, static fn(int $r): bool => $r > $own));
     }
 

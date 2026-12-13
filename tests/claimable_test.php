@@ -85,6 +85,31 @@ final class claimable_test extends \advanced_testcase {
         $this->assertSame(0, claimable::count_visible_for_user($user->id));
     }
 
+    public function test_a_failure_that_credentium_recovers_from_reaches_the_learner(): void {
+        global $DB;
+        $user = $this->getDataGenerator()->create_user();
+        claimable::record_candidate($user->id, 'key-1', null, null);
+        claimable::apply_remote_status($this->row($user->id, 'key-1'), 'failed');
+
+        // Credentium tries again by itself, for instance once credits were bought.
+        $this->assertCount(1, claimable::get_pollable());
+        $this->assertFalse(claimable::apply_remote_status($this->row($user->id, 'key-1'), 'processing'));
+        $this->assertTrue(claimable::apply_remote_status($this->row($user->id, 'key-1'), 'issued'));
+        $this->assertFalse(claimable::apply_remote_status($this->row($user->id, 'key-1'), 'issued'));
+        $this->assertSame(1, claimable::count_for_user($user->id));
+
+        // A late answer must not take back a claim.
+        claimable::mark_claimed($user->id, $this->row($user->id, 'key-1')->id);
+        claimable::apply_remote_status($this->row($user->id, 'key-1'), 'failed');
+        $this->assertSame('claimed', $this->row($user->id, 'key-1')->remotestatus);
+
+        // It does not go on for ever.
+        claimable::record_candidate($user->id, 'key-2', null, null);
+        claimable::apply_remote_status($this->row($user->id, 'key-2'), 'failed');
+        $DB->set_field(claimable::TABLE, 'timecreated', time() - 100 * DAYSECS, ['credentialkey' => 'key-2']);
+        $this->assertCount(0, claimable::get_pollable());
+    }
+
     public function test_the_list_puts_what_the_learner_can_act_on_first(): void {
         $user = $this->getDataGenerator()->create_user();
         foreach (['k-claimed', 'k-processing', 'k-issued'] as $key) {

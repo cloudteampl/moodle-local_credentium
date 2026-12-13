@@ -336,5 +336,69 @@ function xmldb_local_credentium_upgrade($oldversion) {
         upgrade_plugin_savepoint(true, 2026121300, 'local', 'credentium');
     }
 
+    if ($oldversion < 2026121303) {
+        // Version 3.3.0: whose API credentials a request was sent with, and categories that
+        // follow their parent.
+        $fields = [
+            [
+                'local_credentium_issuances',
+                new xmldb_field('keycategoryid', XMLDB_TYPE_INTEGER, '10', null, null, null, null, 'categoryid'),
+            ],
+            [
+                'local_credentium_claims',
+                new xmldb_field('keycategoryid', XMLDB_TYPE_INTEGER, '10', null, null, null, null, 'courseid'),
+            ],
+            [
+                'local_credentium_category_config',
+                new xmldb_field('inheritparent', XMLDB_TYPE_INTEGER, '1', null, XMLDB_NOTNULL, null, '0', 'enabled'),
+            ],
+            [
+                'local_credentium_category_config',
+                new xmldb_field('useglobal', XMLDB_TYPE_INTEGER, '1', null, XMLDB_NOTNULL, null, '0', 'inheritparent'),
+            ],
+        ];
+        foreach ($fields as [$tablename, $field]) {
+            $table = new xmldb_table($tablename);
+            if (!$dbman->field_exists($table, $field)) {
+                $dbman->add_field($table, $field);
+            }
+        }
+
+        // Credentium had accepted these, but an error right afterwards (a message that could not
+        // be sent, for one) made the plugin plan another request, or give up.
+        $accepted = "credentialid IS NOT NULL AND credentialid <> ''
+                     AND (status = 'pending' OR status = 'retrying' OR status = 'failed')";
+        $DB->execute(
+            "UPDATE {local_credentium_issuances}
+                SET timesubmitted = COALESCE(timesubmitted, timeissued, timemodified),
+                    timeissued = COALESCE(timeissued, timemodified)
+              WHERE $accepted"
+        );
+        $DB->execute(
+            "UPDATE {local_credentium_issuances}
+                SET status = 'issued', errorcode = NULL, errormessage = NULL
+              WHERE $accepted"
+        );
+
+        // A new task used to be added every five minutes while a credential waited. One is enough.
+        $seen = [];
+        $tasks = $DB->get_records_select(
+            'task_adhoc',
+            'classname = :classname AND (attemptsavailable IS NULL OR attemptsavailable > 0)',
+            ['classname' => '\\local_credentium\\task\\issue_credential'],
+            'nextruntime, id',
+            'id, customdata'
+        );
+        foreach ($tasks as $task) {
+            $issuanceid = json_decode((string) $task->customdata)->issuanceid ?? 0;
+            if (isset($seen[$issuanceid])) {
+                $DB->delete_records('task_adhoc', ['id' => $task->id]);
+            }
+            $seen[$issuanceid] = true;
+        }
+
+        upgrade_plugin_savepoint(true, 2026121303, 'local', 'credentium');
+    }
+
     return true;
 }
