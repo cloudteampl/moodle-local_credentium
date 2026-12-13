@@ -24,6 +24,7 @@
 
 namespace local_credentium\api;
 
+use local_credentium\local\approval;
 use local_credentium\local\claim_config;
 
 /**
@@ -310,7 +311,8 @@ class claim_client {
      * Fetch claim/issue status for a set of issue-request ids, in batches of 500.
      *
      * @param string[] $issuerequestids Credentium issueRequestId values.
-     * @return array Keyed by issueRequestId; each value is an object {status, credentialid, issuedat, claimedat}.
+     * @return array Keyed by issueRequestId; each value is an object
+     *               {status, credentialid, issuedat, claimedat, approval}.
      */
     public function get_status_batch(array $issuerequestids): array {
         $ids = array_values(array_unique(array_filter(array_map('strval', $issuerequestids), 'strlen')));
@@ -366,6 +368,7 @@ class claim_client {
                 $snapshot->credentialid = isset($row->credentialId) ? (string)$row->credentialId : null;
                 $snapshot->issuedat = isset($row->issuedAt) ? (string)$row->issuedAt : null;
                 $snapshot->claimedat = isset($row->claimedAt) ? (string)$row->claimedAt : null;
+                $snapshot->approval = approval::from_api($row->approval ?? null);
                 $result[(string)$row->issueRequestId] = $snapshot;
             }
         }

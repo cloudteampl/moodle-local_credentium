@@ -5,6 +5,52 @@ All notable changes to the Credentium® Integration plugin will be documented in
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.0] - 2026-12-13
+
+### Added
+- **Second-person approval.** An organisation can require in Credentium® that
+  another person approves every credential requested through the API. The plugin
+  now understands that such a request waits for a decision:
+  - The issuance report shows **Awaiting approval** (with the deadline),
+    **Rejected** and **Expired without a decision**, with a filter and counts. A
+    credential is **Issued** only once it was approved. Decisions are made in the
+    Credentium® issuer panel, never in Moodle.
+  - Learners are told that their credential is waiting for approval, and get the
+    usual "ready to claim" notification after it was approved. If it was not
+    approved, *My credentials* says "Not issued. Contact your teacher."
+  - An expired request can be restored in Credentium® for 30 days. Until then the
+    plugin keeps following it and does not let it be sent again, so a learner
+    cannot end up with two credentials. Completing the course again does not send
+    a new request while an earlier one is waiting, rejected or restorable.
+  - A rejected request can be sent again only by hand, after a confirmation.
+  - Decisions reach the report even when claim status checks and reminders are
+    switched off.
+
+  For organisations without this add-on nothing changes.
+
+### Changed
+- Credentials are requested through `POST /api/credential-issue-requests`. The API
+  key needs the same scopes as before.
+- The hourly rate limit of a category counts requests by the time they were sent.
+  A batch approved all at once therefore no longer uses up the limit.
+- When Credentium® refuses a request, the report shows its reason instead of only
+  the HTTP code.
+
+### Fixed
+- An error after Credentium® had accepted a request (for example while notifying
+  the learner) could send the request a second time.
+
+### Security
+- Error messages stored with an issuance are escaped on the debug and processing
+  pages.
+
+### Upgrade notes
+- Adds `approvalstate` and `approvalexpires` to `local_credentium_claims` and
+  `timesubmitted` to `local_credentium_issuances`. No settings to change.
+- Upgrade to this version **before** approval is switched on for an organisation
+  that issues through Moodle. Earlier versions report a credential as issued while
+  it is still waiting, and never learn that it was rejected.
+
 ## [3.2.1] - 2026-11-04
 
 ### Changed

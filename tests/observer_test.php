@@ -156,4 +156,73 @@ final class observer_test extends \advanced_testcase {
         ]);
         $this->assertEquals(0, $count);
     }
+
+    /**
+     * Completing the course again asks for another credential only when no earlier
+     * request can still lead to one.
+     *
+     * @param string $status Status of the earlier issuance.
+     * @param int $daysago Days since its approval deadline.
+     * @param bool $expected Whether a new request is expected.
+     * @dataProvider earlier_issuance_provider
+     */
+    public function test_completing_again_respects_the_earlier_request(string $status, int $daysago, bool $expected): void {
+        global $DB;
+        $this->resetAfterTest();
+        set_config('enabled', 1, 'local_credentium');
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $user = $this->getDataGenerator()->create_user();
+        local_credentium_save_course_config((object) [
+            'courseid' => $course->id,
+            'enabled' => 1,
+            'templateid' => 'test-template',
+            'sendgrade' => 0,
+            'inherit_category' => 1,
+        ]);
+        $id = $DB->insert_record('local_credentium_issuances', (object) [
+            'userid' => $user->id,
+            'courseid' => $course->id,
+            'templateid' => 'test-template',
+            'credentialid' => 'rq-1',
+            'status' => $status,
+            'timecreated' => time(),
+            'timemodified' => time(),
+        ]);
+        \local_credentium\local\claimable::record_candidate(
+            (int) $user->id,
+            'rq-1',
+            $id,
+            (int) $course->id,
+            (object) ['state' => 'expired', 'expires' => time() - $daysago * DAYSECS]
+        );
+
+        \core\event\course_completed::create([
+            'objectid' => $course->id,
+            'relateduserid' => $user->id,
+            'context' => \context_course::instance($course->id),
+            'courseid' => $course->id,
+            'other' => ['relateduserid' => $user->id],
+        ])->trigger();
+
+        $this->assertSame(
+            $expected ? 1 : 0,
+            $DB->count_records('local_credentium_issuances', ['userid' => $user->id, 'status' => 'pending'])
+        );
+    }
+
+    /**
+     * Earlier issuances and whether they leave room for a new request.
+     *
+     * @return array
+     */
+    public static function earlier_issuance_provider(): array {
+        return [
+            'issued' => ['issued', 0, false],
+            'failed' => ['failed', 0, true],
+            'waiting for approval' => ['awaitingapproval', 0, false],
+            'rejected' => ['approvalrejected', 60, false],
+            'expired, can be restored' => ['approvalexpired', 10, false],
+            'expired for good' => ['approvalexpired', 40, true],
+        ];
+    }
 }

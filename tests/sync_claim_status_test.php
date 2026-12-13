@@ -25,6 +25,7 @@
 namespace local_credentium;
 
 use local_credentium\api\claim_client as apiclient;
+use local_credentium\local\approval;
 use local_credentium\local\claimable;
 
 /**
@@ -328,6 +329,142 @@ final class sync_claim_status_test extends \advanced_testcase {
         );
     }
 
+    public function test_an_expired_request_is_followed_until_it_is_restored_and_issued(): void {
+        set_config('enabled', 1, 'local_credentium');
+        set_config('claimenabled', 1, 'local_credentium');
+        $issuance = $this->waiting_issuance();
+        $messages = $this->redirectMessages();
+
+        $this->run_task($this->make_task([], ['rq-1' => 'failed'], [], ['rq-1' => ['expired', -1]]));
+        $this->assertSame(approval::ISSUANCE_EXPIRED, $this->status_of($issuance));
+        $this->assertSame(approval::ISSUANCE_EXPIRED, $this->shown_status($issuance));
+
+        $this->run_task($this->make_task([], ['rq-1' => 'processing'], [], ['rq-1' => ['pending', 14]]));
+        $this->assertSame(approval::ISSUANCE_AWAITING, $this->status_of($issuance));
+        $this->assertSame(approval::ISSUANCE_AWAITING, $this->shown_status($issuance));
+        $this->assertCount(0, $messages->get_messages(), 'Nothing so far is for the learner to act on.');
+
+        $this->run_task($this->make_task([], ['rq-1' => 'issued'], [], ['rq-1' => ['approved', 14]]));
+        $this->run_task($this->make_task([], ['rq-1' => 'issued'], [], ['rq-1' => ['approved', 14]]));
+        $this->assertSame('issued', $this->status_of($issuance));
+        $this->assertSame('issued', $this->shown_status($issuance));
+        $this->assertCount(1, $messages->get_messages(), 'One "ready to claim" message.');
+    }
+
+    public function test_a_request_is_no_longer_polled_once_nothing_can_change(): void {
+        global $DB;
+        set_config('enabled', 1, 'local_credentium');
+        set_config('claimenabled', 1, 'local_credentium');
+        $this->waiting_issuance();
+        $this->run_task($this->make_task([], ['rq-1' => 'failed'], [], ['rq-1' => ['expired', -1]]));
+        $this->assertCount(1, claimable::get_pollable());
+
+        $DB->set_field(claimable::TABLE, 'approvalexpires', time() - 32 * DAYSECS, ['credentialkey' => 'rq-1']);
+        $this->assertCount(0, claimable::get_pollable(), 'It can no longer be restored.');
+
+        $this->waiting_issuance('rq-2');
+        $this->run_task($this->make_task([], ['rq-2' => 'failed'], [], ['rq-2' => ['rejected', 5]]));
+        $this->assertCount(0, claimable::get_pollable(), 'A rejection is final.');
+    }
+
+    public function test_approvals_are_followed_with_the_claim_feature_off(): void {
+        set_config('enabled', 1, 'local_credentium');
+        set_config('claimenabled', 0, 'local_credentium');
+        $issuance = $this->waiting_issuance();
+        $messages = $this->redirectMessages();
+
+        $this->run_task($this->make_task([], ['rq-1' => 'issued'], [], ['rq-1' => ['approved', 14]]));
+
+        $this->assertSame('issued', $this->status_of($issuance));
+        $this->assertCount(0, $messages->get_messages(), 'Claim reminders are off.');
+
+        // Nothing left to decide, so the next run goes back to doing nothing.
+        $this->run_task($this->make_task([], []));
+        $this->assertSame('disabled', get_config('local_credentium', 'claimlastrunresult'));
+    }
+
+    public function test_nothing_is_followed_while_the_plugin_is_off(): void {
+        set_config('enabled', 0, 'local_credentium');
+        set_config('claimenabled', 1, 'local_credentium');
+        $issuance = $this->waiting_issuance();
+
+        $this->run_task($this->make_task([], ['rq-1' => 'issued'], [], ['rq-1' => ['approved', 14]]));
+
+        $this->assertSame(approval::ISSUANCE_AWAITING, $this->status_of($issuance));
+    }
+
+    public function test_a_waiting_request_that_is_not_tracked_yet_is_picked_up(): void {
+        global $DB;
+        set_config('enabled', 1, 'local_credentium');
+        set_config('claimenabled', 0, 'local_credentium');
+        $issuance = $this->waiting_issuance();
+        $DB->delete_records(claimable::TABLE);
+        $task = new \local_credentium\task\sync_claim_status();
+        $template = $this->make_task([], ['rq-1' => 'failed'], [], ['rq-1' => ['rejected', 5]]);
+        $client = (new \ReflectionProperty($template, 'client'))->getValue($template);
+        $task->set_client($client);
+
+        // The real discovery query, not the canned source.
+        $this->run_task($task);
+
+        $this->assertSame(1, $DB->count_records(claimable::TABLE));
+        $this->assertSame(approval::ISSUANCE_REJECTED, $this->status_of($issuance));
+    }
+
+    /**
+     * Create an issuance whose request waits for approval.
+     *
+     * @param string $key Credentium issueRequestId.
+     * @return \stdClass
+     */
+    private function waiting_issuance(string $key = 'rq-1'): \stdClass {
+        global $DB;
+        $user = $this->getDataGenerator()->create_user();
+        $course = $this->getDataGenerator()->create_course();
+        $issuance = (object) [
+            'userid' => $user->id,
+            'courseid' => $course->id,
+            'templateid' => 'tmpl-1',
+            'credentialid' => $key,
+            'status' => approval::ISSUANCE_AWAITING,
+            'attempts' => 1,
+            'timecreated' => time(),
+            'timemodified' => time(),
+        ];
+        $issuance->id = $DB->insert_record('local_credentium_issuances', $issuance);
+        claimable::record_candidate(
+            (int) $user->id,
+            $key,
+            $issuance->id,
+            (int) $course->id,
+            (object) ['state' => approval::PENDING, 'expires' => time() + DAYSECS]
+        );
+        return $issuance;
+    }
+
+    /**
+     * The stored status of an issuance.
+     *
+     * @param \stdClass $issuance Issuance record.
+     * @return string
+     */
+    private function status_of(\stdClass $issuance): string {
+        global $DB;
+        return $DB->get_field('local_credentium_issuances', 'status', ['id' => $issuance->id], MUST_EXIST);
+    }
+
+    /**
+     * The status the learner's only credential is shown with.
+     *
+     * @param \stdClass $issuance Issuance record.
+     * @return string
+     */
+    private function shown_status(\stdClass $issuance): string {
+        $rows = claimable::list_for_user((int) $issuance->userid);
+        $this->assertCount(1, $rows);
+        return claimable::display_status(reset($rows));
+    }
+
     /**
      * Build a sync task whose every API call fails with the given status.
      *
@@ -427,14 +564,17 @@ final class sync_claim_status_test extends \advanced_testcase {
      * @param \stdClass[] $source Fake source issuances.
      * @param array $statusmap Map of issueRequestId to status string.
      * @param array $credentialids Optional map of issueRequestId to credentialId.
+     * @param array $approvals Optional map of issueRequestId to [state, days until the deadline].
      * @return \local_credentium\task\sync_claim_status
      */
-    private function make_task(array $source, array $statusmap, array $credentialids = []) {
+    private function make_task(array $source, array $statusmap, array $credentialids = [], array $approvals = []) {
         $client = new class ('https://api.example.com', 'pub.key', $statusmap, $credentialids) extends apiclient {
             /** @var array Map of issueRequestId to status string. */
             private array $statusmap;
             /** @var array Map of issueRequestId to credentialId. */
             private array $credentialids;
+            /** @var array Map of issueRequestId to [state, days until the deadline]. */
+            public array $approvals = [];
 
             /**
              * Configure the client double with a canned status map.
@@ -468,6 +608,13 @@ final class sync_claim_status_test extends \advanced_testcase {
                         if (isset($this->credentialids[$id])) {
                             $result['credentialId'] = $this->credentialids[$id];
                         }
+                        if (isset($this->approvals[$id])) {
+                            [$state, $days] = $this->approvals[$id];
+                            $result['approval'] = [
+                                'state' => $state,
+                                'expiresAt' => gmdate('Y-m-d\TH:i:s\Z', time() + $days * DAYSECS),
+                            ];
+                        }
                         $results[] = $result;
                     }
                 }
@@ -490,6 +637,7 @@ final class sync_claim_status_test extends \advanced_testcase {
             }
         };
         $task->source = $source;
+        $client->approvals = $approvals;
         $task->set_client($client);
         return $task;
     }

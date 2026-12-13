@@ -24,6 +24,9 @@
 
 namespace local_credentium\task;
 
+use local_credentium\local\approval;
+use local_credentium\local\claimable;
+
 /**
  * Adhoc task to issue a credential.
  */
@@ -68,6 +71,13 @@ class issue_credential extends \core\task\adhoc_task {
         // Check if already issued.
         if ($issuance->status === 'issued') {
             mtrace("Credential already issued for issuance {$issuance->id}.");
+            return;
+        }
+
+        // Its request is with an approver in Credentium, or was refused by one: submitting
+        // it again could give the learner a second credential.
+        if (!approval::may_submit($issuance)) {
+            mtrace("Issuance {$issuance->id} is '{$issuance->status}'; not submitting it again.");
             return;
         }
 
@@ -260,24 +270,6 @@ class issue_credential extends \core\task\adhoc_task {
             // Issue credential.
             mtrace("Calling API to issue credential with template ID: {$issuance->templateid}");
             $response = $client->issue_credential($issuance->templateid, $user, $course, $additionaldata);
-
-            // Update issuance record.
-            $issuance->credentialid = $response->credential_id;
-            $issuance->status = 'issued';
-            $issuance->timeissued = time();
-            $issuance->errorcode = null;
-            $issuance->errormessage = null;
-            $DB->update_record('local_credentium_issuances', $issuance);
-
-            // Trigger event.
-            $context = \context_course::instance($course->id);
-            $event = \local_credentium\event\credential_issued::create_from_issuance($issuance, $context);
-            $event->trigger();
-
-            // Send notification to user.
-            $this->send_notification($user, $course, true);
-
-            mtrace("Successfully issued credential {$response->credential_id} for user {$user->id} in course {$course->id}.");
         } catch (\Exception $e) {
             $errorcode = 'API_ERROR';
             $errormessage = $e->getMessage();
@@ -345,7 +337,62 @@ class issue_credential extends \core\task\adhoc_task {
                 // Mark as failed after max attempts and send notification.
                 $this->mark_failed($issuance, $errorcode, $errormessage, $user, $course);
             }
+            return;
         }
+
+        // Outside the try block on purpose: Credentium has the request now, so nothing that
+        // goes wrong from here on may lead to the retry above and a second credential.
+        $this->mark_accepted($issuance, $response, $user, $course);
+    }
+
+    /**
+     * Record that Credentium accepted the request, and tell the learner.
+     *
+     * @param \stdClass $issuance The issuance record
+     * @param \stdClass $response Answer of {@see \local_credentium\api\client::issue_credential()}
+     * @param \stdClass $user The user object
+     * @param \stdClass $course The course object
+     */
+    private function mark_accepted(\stdClass $issuance, \stdClass $response, \stdClass $user, \stdClass $course): void {
+        global $DB;
+
+        $waits = $response->approval !== null && $response->approval->state === approval::PENDING;
+
+        $issuance->credentialid = $response->credential_id;
+        $issuance->status = $waits ? approval::ISSUANCE_AWAITING : 'issued';
+        $issuance->timesubmitted = time();
+        $issuance->timeissued = $waits ? null : time();
+        $issuance->timemodified = time();
+        $issuance->errorcode = null;
+        $issuance->errormessage = null;
+        $DB->update_record('local_credentium_issuances', $issuance);
+
+        claimable::forget_refused((int) $issuance->id, $issuance->credentialid);
+
+        if ($waits) {
+            // Tracked from this moment, so the learner and the report see the deadline
+            // without waiting for the next status check.
+            claimable::record_candidate(
+                (int) $user->id,
+                $issuance->credentialid,
+                (int) $issuance->id,
+                (int) $course->id,
+                $response->approval
+            );
+            $this->send_notification($user, $course, 'notification:awaitingapproval');
+            mtrace("Request {$issuance->credentialid} for user {$user->id} in course {$course->id} "
+                . "waits for approval in Credentium.");
+            return;
+        }
+
+        // Trigger event.
+        $context = \context_course::instance($course->id);
+        \local_credentium\event\credential_issued::create_from_issuance($issuance, $context)->trigger();
+
+        // Send notification to user.
+        $this->send_notification($user, $course, 'notification:credentialissued');
+
+        mtrace("Successfully issued credential {$issuance->credentialid} for user {$user->id} in course {$course->id}.");
     }
 
     /**
@@ -373,7 +420,7 @@ class issue_credential extends \core\task\adhoc_task {
 
         // Send notification after the event is triggered and state is persisted.
         if ($user && $course) {
-            $this->send_notification($user, $course, false);
+            $this->send_notification($user, $course, 'notification:credentialfailed');
         }
     }
 
@@ -382,11 +429,10 @@ class issue_credential extends \core\task\adhoc_task {
      *
      * @param \stdClass $user The user
      * @param \stdClass $course The course
-     * @param bool $success Whether the issuance was successful
+     * @param string $stringkey Language string of the body; the subject is its _subject sibling
      */
-    private function send_notification($user, $course, $success) {
+    protected function send_notification($user, $course, string $stringkey) {
         $context = \context_course::instance($course->id);
-        $stringkey = $success ? 'notification:credentialissued' : 'notification:credentialfailed';
 
         // The course name goes into both a plain-text and an HTML rendering of the same string,
         // so it has to be formatted twice: unescaped for the plain part, escaped for the HTML part.
@@ -423,7 +469,8 @@ class issue_credential extends \core\task\adhoc_task {
     private function check_rate_limit($categoryid, $limit) {
         global $DB;
 
-        // Count credentials issued in the last hour for this category.
+        // Count requests Credentium accepted in the last hour for this category. Not credentials
+        // issued: a request can wait days for approval, and a whole batch is approved at once.
         $onehourago = time() - 3600;
 
         // Handle NULL categoryid comparison for cross-database compatibility.
@@ -431,22 +478,20 @@ class issue_credential extends \core\task\adhoc_task {
             $sql = "SELECT COUNT(*)
                     FROM {local_credentium_issuances}
                     WHERE categoryid IS NULL
-                      AND status = 'issued'
-                      AND timeissued >= :onehourago";
+                      AND timesubmitted >= :onehourago";
             $count = $DB->count_records_sql($sql, ['onehourago' => $onehourago]);
         } else {
             $sql = "SELECT COUNT(*)
                     FROM {local_credentium_issuances}
                     WHERE categoryid = :categoryid
-                      AND status = 'issued'
-                      AND timeissued >= :onehourago";
+                      AND timesubmitted >= :onehourago";
             $count = $DB->count_records_sql($sql, [
                 'categoryid' => $categoryid,
                 'onehourago' => $onehourago,
             ]);
         }
 
-        mtrace("Rate limit check: {$count}/{$limit} credentials issued in last hour for category " .
+        mtrace("Rate limit check: {$count}/{$limit} credentials requested in last hour for category " .
                ($categoryid ?? 'global'));
 
         return $count < $limit;

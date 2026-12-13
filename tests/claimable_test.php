@@ -101,6 +101,30 @@ final class claimable_test extends \advanced_testcase {
         $this->assertSame(['k-issued', 'k-processing', 'k-claimed'], $keys);
     }
 
+    public function test_a_request_that_was_not_approved_stays_on_the_page_last(): void {
+        $user = $this->getDataGenerator()->create_user();
+        $waiting = (object) ['state' => 'pending', 'expires' => time() + DAYSECS];
+        claimable::record_candidate($user->id, 'k-rejected', null, null, $waiting);
+        claimable::record_candidate($user->id, 'k-waiting', null, null, $waiting);
+        claimable::record_candidate($user->id, 'k-broken', null, null);
+        claimable::record_candidate($user->id, 'k-claimed', null, null);
+        claimable::apply_snapshot($this->row($user->id, 'k-rejected'), (object) [
+            'status' => 'failed',
+            'approval' => (object) ['state' => 'rejected', 'expires' => time() + DAYSECS],
+        ]);
+        claimable::apply_snapshot($this->row($user->id, 'k-broken'), (object) ['status' => 'failed']);
+        claimable::apply_snapshot($this->row($user->id, 'k-claimed'), (object) ['status' => 'claimed']);
+
+        $rows = array_values(claimable::list_for_user($user->id));
+
+        $this->assertSame(['k-waiting', 'k-claimed', 'k-rejected'], array_column($rows, 'credentialkey'));
+        $this->assertSame(3, claimable::count_visible_for_user($user->id));
+        $this->assertSame(
+            ['awaitingapproval', 'claimed', 'approvalrejected'],
+            array_map([claimable::class, 'display_status'], $rows)
+        );
+    }
+
     public function test_a_user_with_nothing_tracked_has_nothing_to_show(): void {
         $user = $this->getDataGenerator()->create_user();
 

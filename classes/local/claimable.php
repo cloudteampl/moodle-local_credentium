@@ -125,11 +125,8 @@ class claimable {
     protected static function query_visible_count(int $userid): int {
         global $DB;
         try {
-            return $DB->count_records_select(
-                self::TABLE,
-                'userid = :userid AND remotestatus <> :failed',
-                ['userid' => $userid, 'failed' => self::STATUS_FAILED]
-            );
+            [$sql, $params] = self::visible_sql();
+            return $DB->count_records_select(self::TABLE, "userid = :userid AND $sql", $params + ['userid' => $userid]);
         } catch (\dml_exception $e) {
             // Never break page rendering because of this plugin.
             return 0;
@@ -183,10 +180,12 @@ class claimable {
      * that emptied itself, so a learner who had collected everything was told they
      * had nothing — and had no way back to what they had just earned. Failed
      * issuances stay out: the learner can do nothing about one, and the admin
-     * report already accounts for them.
+     * report already accounts for them. A request that was not approved is the
+     * exception: the learner was told it was waiting, so it must not just vanish.
      *
      * Ordered by what the learner can act on: ready to claim first, then still
-     * processing, then the collected ones, each group most-recent first.
+     * processing, then the collected ones, then the ones not approved, each group
+     * most-recent first.
      *
      * @param int $userid User id.
      * @return \stdClass[] Rows in display order.
@@ -198,19 +197,53 @@ class claimable {
         $order = "CASE remotestatus
                        WHEN :issuedorder THEN 0
                        WHEN :claimedorder THEN 2
+                       WHEN :failedorder THEN 3
                        ELSE 1
                   END ASC, timemodified DESC";
+        [$sql, $params] = self::visible_sql();
         return $DB->get_records_select(
             self::TABLE,
-            'userid = :userid AND remotestatus <> :failed',
-            [
+            "userid = :userid AND $sql",
+            $params + [
                 'userid' => $userid,
-                'failed' => self::STATUS_FAILED,
                 'issuedorder' => self::STATUS_ISSUED,
                 'claimedorder' => self::STATUS_CLAIMED,
+                'failedorder' => self::STATUS_FAILED,
             ],
             $order
         );
+    }
+
+    /**
+     * Condition for rows a learner gets to see.
+     *
+     * @return array [string $sql, array $params]
+     */
+    private static function visible_sql(): array {
+        return [
+            '(remotestatus <> :failed OR approvalstate = :rejected OR approvalstate = :expired)',
+            ['failed' => self::STATUS_FAILED, 'rejected' => approval::REJECTED, 'expired' => approval::EXPIRED],
+        ];
+    }
+
+    /**
+     * The status to show for a row: the approval's while it decides, the credential's otherwise.
+     *
+     * @param \stdClass $row Tracking row.
+     * @return string A STATUS_* constant, or one of approval::ISSUANCE_*.
+     */
+    public static function display_status(\stdClass $row): string {
+        $state = $row->approvalstate ?? null;
+        if ($row->remotestatus === self::STATUS_FAILED) {
+            if ($state === approval::REJECTED) {
+                return approval::ISSUANCE_REJECTED;
+            }
+            return $state === approval::EXPIRED ? approval::ISSUANCE_EXPIRED : self::STATUS_FAILED;
+        }
+        if ($row->remotestatus === self::STATUS_PROCESSING && $state === approval::PENDING) {
+            return approval::ISSUANCE_AWAITING;
+        }
+        return $row->remotestatus;
     }
 
     /**
@@ -227,22 +260,36 @@ class claimable {
     }
 
     /**
-     * Rows that still need remote status polling (not claimed/failed).
+     * Condition for rows whose remote status can still change.
+     *
+     * Claimed and failed are final, with one exception: a request whose approval expired
+     * counts as failed, yet can be restored in Credentium for a while.
+     *
+     * @param bool $approvalsonly Only rows that depend on an approval.
+     * @return array [string $sql, array $params]
+     */
+    public static function pollable_sql(bool $approvalsonly = false): array {
+        [$sql, $params] = approval::open_sql();
+        if ($approvalsonly) {
+            return [$sql, $params];
+        }
+        return [
+            "((remotestatus <> :claimed AND remotestatus <> :failed) OR $sql)",
+            $params + ['claimed' => self::STATUS_CLAIMED, 'failed' => self::STATUS_FAILED],
+        ];
+    }
+
+    /**
+     * Rows that still need remote status polling.
      *
      * @param int $limit Max rows (0 = no limit).
+     * @param bool $approvalsonly Only rows that depend on an approval.
      * @return \stdClass[]
      */
-    public static function get_pollable(int $limit = 0): array {
+    public static function get_pollable(int $limit = 0, bool $approvalsonly = false): array {
         global $DB;
-        return $DB->get_records_select(
-            self::TABLE,
-            'remotestatus <> :claimed AND remotestatus <> :failed',
-            ['claimed' => self::STATUS_CLAIMED, 'failed' => self::STATUS_FAILED],
-            'timechecked ASC',
-            '*',
-            0,
-            $limit
-        );
+        [$sql, $params] = self::pollable_sql($approvalsonly);
+        return $DB->get_records_select(self::TABLE, $sql, $params, 'timechecked ASC', '*', 0, $limit);
     }
 
     /**
@@ -254,9 +301,16 @@ class claimable {
      * @param string $credentialkey Credentium issueRequestId.
      * @param int|null $issuanceid Source local_credentium_issuances.id.
      * @param int|null $courseid Course id.
+     * @param \stdClass|null $approval The approval it waits for, see {@see approval::from_api()}.
      * @return bool True if a new row was inserted.
      */
-    public static function record_candidate(int $userid, string $credentialkey, ?int $issuanceid, ?int $courseid): bool {
+    public static function record_candidate(
+        int $userid,
+        string $credentialkey,
+        ?int $issuanceid,
+        ?int $courseid,
+        ?\stdClass $approval = null
+    ): bool {
         global $DB;
         if ($DB->record_exists(self::TABLE, ['userid' => $userid, 'credentialkey' => $credentialkey])) {
             return false;
@@ -268,6 +322,8 @@ class claimable {
             'issuanceid' => $issuanceid,
             'courseid' => $courseid,
             'remotestatus' => self::STATUS_PROCESSING,
+            'approvalstate' => $approval->state ?? null,
+            'approvalexpires' => $approval->expires ?? null,
             'dismissed' => 0,
             'timecreated' => $now,
             'timemodified' => $now,
@@ -293,6 +349,52 @@ class claimable {
         }
         self::purge_cache($userid);
         return true;
+    }
+
+    /**
+     * Forget requests of an issuance that were not approved, once it was sent again.
+     *
+     * The learner would otherwise see the same course twice: refused, and waiting.
+     *
+     * @param int $issuanceid Source issuance.
+     * @param string $currentkey The issueRequestId that replaced them.
+     * @return void
+     */
+    public static function forget_refused(int $issuanceid, string $currentkey): void {
+        global $DB;
+        $rows = $DB->get_records_select(
+            self::TABLE,
+            'issuanceid = :issuanceid AND credentialkey <> :current
+                AND (approvalstate = :rejected OR approvalstate = :expired)',
+            [
+                'issuanceid' => $issuanceid,
+                'current' => $currentkey,
+                'rejected' => approval::REJECTED,
+                'expired' => approval::EXPIRED,
+            ],
+            '',
+            'id, userid'
+        );
+        foreach ($rows as $row) {
+            $DB->delete_records(self::TABLE, ['id' => $row->id]);
+            self::purge_cache((int) $row->userid);
+        }
+    }
+
+    /**
+     * Apply one polled result to a tracking row: its approval, then its status.
+     *
+     * @param \stdClass $row Existing row (must include id and userid).
+     * @param \stdClass $snapshot Result of {@see \local_credentium\api\claim_client::get_status_batch()}.
+     * @return bool As {@see self::apply_remote_status()}.
+     */
+    public static function apply_snapshot(\stdClass $row, \stdClass $snapshot): bool {
+        if (!approval::apply($row, $snapshot->approval ?? null)) {
+            // Out of date, or being stored by another process right now.
+            self::mark_checked([(int) $row->id]);
+            return false;
+        }
+        return self::apply_remote_status($row, $snapshot->status, $snapshot->credentialid ?? null);
     }
 
     /**

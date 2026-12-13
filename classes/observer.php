@@ -24,6 +24,8 @@
 
 namespace local_credentium;
 
+use local_credentium\local\approval;
+
 /**
  * Event observers: create issuance records on course completion and clean up
  * plugin data when a user is deleted.
@@ -89,21 +91,21 @@ class observer {
         }
 
         try {
-            // Check for existing pending/retrying/issued record (inside lock).
-            $existing = $DB->get_record_select(
+            // Check for an existing record that rules out another request (inside lock).
+            $existing = $DB->get_records(
                 'local_credentium_issuances',
-                'userid = :userid AND courseid = :courseid AND status IN (:s1, :s2, :s3)',
-                ['userid' => $userid, 'courseid' => $courseid,
-                 's1' => 'pending', 's2' => 'retrying', 's3' => 'issued']
+                ['userid' => $userid, 'courseid' => $courseid],
+                'id DESC'
             );
-
-            if ($existing) {
-                local_credentium_log('Skipping duplicate issuance', [
-                    'userid' => $userid,
-                    'courseid' => $courseid,
-                    'existing_status' => $existing->status,
-                ]);
-                return;
+            foreach ($existing as $issuance) {
+                if (approval::blocks_new_request($issuance)) {
+                    local_credentium_log('Skipping duplicate issuance', [
+                        'userid' => $userid,
+                        'courseid' => $courseid,
+                        'existing_status' => $issuance->status,
+                    ]);
+                    return;
+                }
             }
 
             // Create issuance record.

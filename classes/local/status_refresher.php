@@ -100,15 +100,11 @@ class status_refresher {
     protected function do_refresh(int $userid, int $minage): int {
         global $DB;
 
+        [$sql, $params] = claimable::pollable_sql();
         $rows = $DB->get_records_select(
             claimable::TABLE,
-            'userid = :userid AND remotestatus <> :claimed AND remotestatus <> :failed AND timechecked < :cutoff',
-            [
-                'userid' => $userid,
-                'claimed' => claimable::STATUS_CLAIMED,
-                'failed' => claimable::STATUS_FAILED,
-                'cutoff' => time() - $minage,
-            ],
+            "userid = :userid AND timechecked < :cutoff AND $sql",
+            $params + ['userid' => $userid, 'cutoff' => time() - $minage],
             'timechecked ASC',
             '*',
             0,
@@ -164,12 +160,7 @@ class status_refresher {
             $unreported = [];
             foreach ($group['rows'] as $row) {
                 if (isset($statuses[$row->credentialkey])) {
-                    $snapshot = $statuses[$row->credentialkey];
-                    $becameready = claimable::apply_remote_status(
-                        $row,
-                        $snapshot->status,
-                        $snapshot->credentialid ?? null
-                    );
+                    $becameready = claimable::apply_snapshot($row, $statuses[$row->credentialkey]);
                     if ($becameready) {
                         // Same exactly-once semantics as cron: apply_remote_status()
                         // decides the transition under a per-row lock against the

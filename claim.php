@@ -123,7 +123,7 @@ if (!local_credentium_claim_enabled()) {
                 $statuses = $client->get_status_batch([$row->credentialkey]);
                 if (isset($statuses[$row->credentialkey])) {
                     $remote = $statuses[$row->credentialkey]->status;
-                    claimable::apply_remote_status($row, $remote);
+                    claimable::apply_snapshot($row, $statuses[$row->credentialkey]);
                     if ($remote === claimable::STATUS_CLAIMED) {
                         $message = get_string('claim_alreadyclaimed', 'local_credentium');
                         $messagetype = \core\output\notification::NOTIFY_SUCCESS;

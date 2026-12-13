@@ -25,6 +25,7 @@
 namespace local_credentium\task;
 
 use local_credentium\api\claim_client;
+use local_credentium\local\approval;
 use local_credentium\local\claimable;
 use local_credentium\local\claim_config;
 use local_credentium\local\notifier;
@@ -72,6 +73,14 @@ class sync_claim_status extends \core\task\scheduled_task {
     protected $client = null;
 
     /**
+     * @var bool Whether this run only follows approvals.
+     *
+     * With the claim feature off nobody is reminded to claim anything, but the issuance
+     * report still has to learn what the approvers decided.
+     */
+    protected $approvalsonly = false;
+
+    /**
      * Human-readable task name.
      *
      * @return string
@@ -110,7 +119,8 @@ class sync_claim_status extends \core\task\scheduled_task {
 
         claim_config::reset_cache();
 
-        if (!local_credentium_claim_enabled()) {
+        $this->approvalsonly = !local_credentium_claim_enabled();
+        if ($this->approvalsonly && !(local_credentium_is_enabled() && approval::has_open())) {
             mtrace('Credentium claim status checks are disabled; nothing to do.');
             $this->record_run(self::RESULT_DISABLED);
             return;
@@ -143,11 +153,14 @@ class sync_claim_status extends \core\task\scheduled_task {
         foreach ($this->fetch_source_issuances(self::MAX_PER_RUN) as $issuance) {
             $courseid = isset($issuance->courseid) && $issuance->courseid !== null ? (int) $issuance->courseid : null;
             $issuanceid = isset($issuance->id) ? (int) $issuance->id : null;
+            // The deadline is not known here; the poll that follows fills it in.
+            $waits = ($issuance->status ?? '') === approval::ISSUANCE_AWAITING;
             $tracked = claimable::record_candidate(
                 (int) $issuance->userid,
                 (string) $issuance->credentialid,
                 $issuanceid,
-                $courseid
+                $courseid,
+                $waits ? (object) ['state' => approval::PENDING, 'expires' => null] : null
             );
             if ($tracked) {
                 $new++;
@@ -157,20 +170,23 @@ class sync_claim_status extends \core\task\scheduled_task {
     }
 
     /**
-     * Read issued credentials from the issuances table.
+     * Read accepted requests from the issuances table.
      *
      * Isolated as its own method so tests can supply source data directly.
      *
      * @param int $limit Maximum rows to return this run.
-     * @return \stdClass[] Rows with id, userid, courseid, credentialid.
+     * @return \stdClass[] Rows with id, userid, courseid, credentialid, status.
      */
     protected function fetch_source_issuances(int $limit): array {
         global $DB;
-        // Only fetch issued credentials we are not already tracking, bounded per run.
+        // Only fetch accepted requests we are not already tracking, bounded per run. Those
+        // waiting for approval are normally tracked from the moment they were accepted.
         // A single indexed anti-join replaces one record_exists() round-trip per source row.
-        $sql = "SELECT i.id, i.userid, i.courseid, i.credentialid
+        $statuses = $this->approvalsonly ? [approval::ISSUANCE_AWAITING] : ['issued', approval::ISSUANCE_AWAITING];
+        [$insql, $params] = $DB->get_in_or_equal($statuses, SQL_PARAMS_NAMED, 'status');
+        $sql = "SELECT i.id, i.userid, i.courseid, i.credentialid, i.status
                   FROM {local_credentium_issuances} i
-                 WHERE i.status = :status
+                 WHERE i.status $insql
                    AND i.credentialid IS NOT NULL
                    AND i.credentialid <> :empty
                    AND NOT EXISTS (
@@ -179,7 +195,7 @@ class sync_claim_status extends \core\task\scheduled_task {
                         WHERE s.userid = i.userid
                           AND s.credentialkey = i.credentialid)
               ORDER BY i.id ASC";
-        return $DB->get_records_sql($sql, ['status' => 'issued', 'empty' => ''], 0, $limit);
+        return $DB->get_records_sql($sql, $params + ['empty' => ''], 0, $limit);
     }
 
     /**
@@ -192,7 +208,7 @@ class sync_claim_status extends \core\task\scheduled_task {
      * @return void
      */
     protected function poll(): void {
-        $rows = claimable::get_pollable(self::MAX_PER_RUN);
+        $rows = claimable::get_pollable(self::MAX_PER_RUN, $this->approvalsonly);
         if (empty($rows)) {
             mtrace('No credentials pending a claim status check.');
             $this->record_run(self::RESULT_OK);
@@ -275,13 +291,8 @@ class sync_claim_status extends \core\task\scheduled_task {
             foreach ($group['rows'] as $row) {
                 $polled++;
                 if (isset($statuses[$row->credentialkey])) {
-                    $snapshot = $statuses[$row->credentialkey];
-                    $becameready = claimable::apply_remote_status(
-                        $row,
-                        $snapshot->status,
-                        $snapshot->credentialid ?? null
-                    );
-                    if ($becameready) {
+                    $becameready = claimable::apply_snapshot($row, $statuses[$row->credentialkey]);
+                    if ($becameready && !$this->approvalsonly) {
                         // Best-effort push; a failure is counted so the report can flag it.
                         if (notifier::credential_ready($row)) {
                             $notified++;

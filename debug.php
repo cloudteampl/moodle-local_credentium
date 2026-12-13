@@ -25,6 +25,8 @@
 require_once(__DIR__ . '/../../config.php');
 require_once($CFG->libdir . '/adminlib.php');
 
+use local_credentium\local\approval;
+
 $id = required_param('id', PARAM_INT);
 
 require_login();
@@ -58,6 +60,14 @@ $user = $DB->get_record('user', ['id' => $issuance->userid]);
 $course = $DB->get_record('course', ['id' => $issuance->courseid]);
 $courseconfig = $DB->get_record('local_credentium_course_config', ['courseid' => $issuance->courseid]);
 
+$tracking = $DB->get_record(
+    'local_credentium_claims',
+    ['userid' => $issuance->userid, 'credentialkey' => (string) $issuance->credentialid]
+);
+$approvaltext = empty($tracking->approvalstate)
+    ? 'None'
+    : $tracking->approvalstate . ($tracking->approvalexpires ? ', deadline ' . userdate($tracking->approvalexpires) : '');
+
 echo html_writer::tag('h3', 'Issuance Details');
 $table = new html_table();
 $table->data = [
@@ -70,10 +80,12 @@ $table->data = [
     ['Grade', $issuance->grade ?? 'N/A'],
     ['Time Created', userdate($issuance->timecreated)],
     ['Time Modified', userdate($issuance->timemodified)],
+    ['Time Submitted', $issuance->timesubmitted ? userdate($issuance->timesubmitted) : 'Not submitted'],
     ['Time Issued', $issuance->timeissued ? userdate($issuance->timeissued) : 'Not issued'],
+    ['Approval', $approvaltext],
     ['Credential ID', $issuance->credentialid ?? 'None'],
     ['Error Code', $issuance->errorcode ?? 'None'],
-    ['Error Message', $issuance->errormessage ?? 'None'],
+    ['Error Message', s($issuance->errormessage ?? 'None')],
 ];
 echo html_writer::table($table);
 
@@ -173,7 +185,7 @@ if ($action === 'execute' && confirm_sesskey()) {
         ['Status', get_string('status_' . $issuance->status, 'local_credentium')],
         ['Attempts', $issuance->attempts],
         ['Error Code', $issuance->errorcode ?? 'None'],
-        ['Error Message', $issuance->errormessage ?? 'None'],
+        ['Error Message', s($issuance->errormessage ?? 'None')],
         ['Credential ID', $issuance->credentialid ?? 'None'],
     ];
     echo html_writer::table($statustable);
@@ -222,7 +234,7 @@ try {
 echo html_writer::tag('h3', 'Actions', ['class' => 'mt-4']);
 
 // Execute Task Now button (shows detailed output on same page).
-if ($issuance->status !== 'issued') {
+if (approval::may_submit($issuance)) {
     echo html_writer::link(
         new moodle_url('/local/credentium/debug.php', ['id' => $issuance->id, 'action' => 'execute', 'sesskey' => sesskey()]),
         'Execute Task Now (Show Details)',
