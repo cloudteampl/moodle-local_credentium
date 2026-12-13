@@ -24,6 +24,8 @@
 
 namespace local_credentium\task;
 
+use local_credentium\local\approval;
+
 /**
  * Cleanup old issuance records task.
  *
@@ -44,8 +46,9 @@ class cleanup_old_issuances extends \core\task\scheduled_task {
     /**
      * Execute the cleanup task.
      *
-     * Deletes issuance records (regardless of status) that are older than
-     * the configured data retention period.
+     * Deletes issuance records that are older than the configured data retention
+     * period. One that still waits for approval is kept until it is decided: without
+     * it, completing the course again would request a second credential.
      */
     public function execute() {
         global $DB;
@@ -69,8 +72,8 @@ class cleanup_old_issuances extends \core\task\scheduled_task {
         // Count records to be deleted (for logging).
         $count = $DB->count_records_select(
             'local_credentium_issuances',
-            'timecreated < :cutoff',
-            ['cutoff' => $cutofftime]
+            'timecreated < :cutoff AND status <> :waiting',
+            ['cutoff' => $cutofftime, 'waiting' => approval::ISSUANCE_AWAITING]
         );
 
         if ($count == 0) {
@@ -83,8 +86,8 @@ class cleanup_old_issuances extends \core\task\scheduled_task {
         // Delete old records.
         $deleted = $DB->delete_records_select(
             'local_credentium_issuances',
-            'timecreated < :cutoff',
-            ['cutoff' => $cutofftime]
+            'timecreated < :cutoff AND status <> :waiting',
+            ['cutoff' => $cutofftime, 'waiting' => approval::ISSUANCE_AWAITING]
         );
 
         if ($deleted) {

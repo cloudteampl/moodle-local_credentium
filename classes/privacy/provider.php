@@ -70,6 +70,8 @@ class provider implements
                 'credentialid' => 'privacy:metadata:local_credentium_claims:credentialid',
                 'courseid' => 'privacy:metadata:local_credentium_claims:courseid',
                 'remotestatus' => 'privacy:metadata:local_credentium_claims:remotestatus',
+                'approvalstate' => 'privacy:metadata:local_credentium_claims:approvalstate',
+                'approvalexpires' => 'privacy:metadata:local_credentium_claims:approvalexpires',
                 'timecreated' => 'privacy:metadata:local_credentium_claims:timecreated',
             ],
             'privacy:metadata:local_credentium_claims'
@@ -254,6 +256,10 @@ class provider implements
                             'credentialkey' => $claim->credentialkey,
                             'credentialid' => $claim->credentialid,
                             'status' => $claim->remotestatus,
+                            'approval' => $claim->approvalstate,
+                            'approvalexpires' => $claim->approvalexpires
+                                ? transform::datetime($claim->approvalexpires)
+                                : null,
                             'timecreated' => transform::datetime($claim->timecreated),
                         ];
                     }

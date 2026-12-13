@@ -27,6 +27,7 @@ require_once($CFG->libdir . '/adminlib.php');
 require_once(__DIR__ . '/lib.php');
 
 use local_credentium\local\claimable;
+use local_credentium\local\approval;
 use local_credentium\local\claim_config;
 use local_credentium\task\sync_claim_status;
 
@@ -62,9 +63,17 @@ if (!local_credentium_claim_enabled()) {
 }
 
 // Status breakdown.
-$counts = $DB->get_records_sql(
-    'SELECT remotestatus, COUNT(*) AS cnt FROM {local_credentium_claims} GROUP BY remotestatus'
+$counts = [];
+$groups = $DB->get_recordset_sql(
+    'SELECT remotestatus, approvalstate, COUNT(*) AS cnt
+       FROM {local_credentium_claims}
+   GROUP BY remotestatus, approvalstate'
 );
+foreach ($groups as $group) {
+    $status = claimable::display_status($group);
+    $counts[$status] = ($counts[$status] ?? 0) + (int) $group->cnt;
+}
+$groups->close();
 
 $total = 0;
 $table = new html_table();
@@ -82,9 +91,16 @@ $statuses = [
     claimable::STATUS_UNKNOWN,
 ];
 foreach ($statuses as $status) {
-    $cnt = isset($counts[$status]) ? (int) $counts[$status]->cnt : 0;
+    $cnt = $counts[$status] ?? 0;
     $total += $cnt;
     $table->data[] = [get_string('claimstatus_' . $status, 'local_credentium'), $cnt];
+}
+// Only where requests need approval, so nothing changes for everybody else.
+foreach ([approval::ISSUANCE_AWAITING, approval::ISSUANCE_REJECTED, approval::ISSUANCE_EXPIRED] as $status) {
+    if (!empty($counts[$status])) {
+        $total += $counts[$status];
+        $table->data[] = [get_string('status_' . $status, 'local_credentium'), $counts[$status]];
+    }
 }
 
 echo html_writer::table($table);

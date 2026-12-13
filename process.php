@@ -64,7 +64,7 @@ if (empty($pendingissuances)) {
 
         // Show previous error if retrying.
         if ($issuance->status === 'retrying' && !empty($issuance->errormessage)) {
-            echo html_writer::tag('small', ' (Previous error: ' . $issuance->errormessage . ')', ['class' => 'text-muted']);
+            echo html_writer::tag('small', ' (Previous error: ' . s($issuance->errormessage) . ')', ['class' => 'text-muted']);
         }
         flush();
 

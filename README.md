@@ -1,6 +1,6 @@
 # Credentium® Integration for Moodle
 
-**Version:** 3.2.1
+**Version:** 3.3.0
 **Author:** CloudTeam Sp. z o.o.
 **License:** GNU GPL v3 or later (Plugin is FREE)
 **Moodle Compatibility:** 4.5 LTS, 5.1, 5.2 and 5.3 LTS (5.0 is end-of-life and no longer tested)
@@ -44,6 +44,13 @@ This plugin is **free and open source**, but it requires an active **paid subscr
 - **Shared API Connection**: The claim feature reuses this plugin's API URL/key (including per-category credentials in category mode); the key additionally needs the `credentials:read` scope, which **Test connection** verifies explicitly
 - **Operational Report**: Site administration > Reports > *Credentium® Claim status* shows the status breakdown, task diagnostics, per-cause failure advice, and a "Check status now" button
 
+### Second-Person Approval (v3.3)
+For organisations that require another person to approve credentials requested through the API (an add-on in Credentium®). Without it, nothing here applies.
+- **Honest Status**: The report shows *Awaiting approval* with its deadline, *Rejected* and *Expired without a decision*; a credential counts as *Issued* only once it was approved
+- **Decided in Credentium®**: Approvers decide in the Credentium® issuer panel. Moodle only shows the outcome, after the next status check
+- **No Second Credential**: A request that is waiting, or expired less than 30 days ago (it can still be restored in Credentium®), cannot be sent again. A rejected one can, by hand and after a confirmation
+- **Learners Stay Informed**: They are told that the credential is waiting, and notified when it is ready to claim
+
 ### GDPR Compliance
 - **Automated Data Cleanup**: Scheduled task runs daily at 2:00 AM to delete records older than configured retention period (default: 365 days)
 - **User Deletion Observer**: Automatically deletes all credential issuance records when a user is deleted from Moodle
@@ -71,7 +78,7 @@ This plugin is **free and open source**, but it requires an active **paid subscr
    - Retries grade fetch if needed (up to 10 attempts with exponential backoff)
    - Initializes API client with category-specific or global credentials
    - Sends credential issuance request to Credentium® API
-   - Updates issuance status (issued/failed)
+   - Updates issuance status (issued/failed, or awaiting approval when the organisation requires it)
    - Triggers events and sends user notifications
    - Implements retry logic with exponential backoff on API errors (max 3 attempts)
 
@@ -343,7 +350,7 @@ When **category mode** is enabled:
 ### Tables
 
 1. **local_credentium_issuances**: Tracks all credential issuance attempts
-   - Fields: id, userid, courseid, templateid, categoryid, status, grade, credentialid, attempts, errorcode, errormessage, timecreated, timemodified, timeissued
+   - Fields: id, userid, courseid, templateid, categoryid, status, grade, credentialid, attempts, errorcode, errormessage, timecreated, timemodified, timeissued, timecompleted, timesubmitted
 
 2. **local_credentium_course_config**: Course-level configuration
    - Fields: id, courseid, enabled, templateid, sendgrade, mingrade, issuancetrigger, inherit_category, timecreated, timemodified
@@ -364,7 +371,7 @@ When **category mode** is enabled:
 2. **Clean Up Old Issuance Records** (`cleanup_old_issuances`):
    - Runs daily at 2:00 AM (server time)
    - Deletes records older than configured retention period
-   - Deletes ALL records regardless of status (issued, failed, pending)
+   - Deletes records regardless of status, except those still waiting for approval
    - Logs deletion count for audit trail
 
 ## Security
@@ -423,6 +430,10 @@ This plugin communicates with the **Credentium® API** (a paid third-party comme
 - Check if course is enabled for Credentium
 - Check if category is paused
 - Review issuance report for error messages
+
+**Credential stays at "Awaiting approval":**
+- Someone with the right to approve has to decide in the Credentium® issuer panel; the report shows the deadline
+- The decision appears in Moodle after the next run of the claim status task (default: every 15 minutes)
 
 **Grade not included:**
 - Template may not require grade

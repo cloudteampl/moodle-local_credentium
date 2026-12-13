@@ -124,7 +124,7 @@ $table->data = [
     ['Status', $updated->status],
     ['Attempts', $updated->attempts],
     ['Error Code', $updated->errorcode ?? 'None'],
-    ['Error Message', $updated->errormessage ?? 'None'],
+    ['Error Message', s($updated->errormessage ?? 'None')],
     ['Credential ID', $updated->credentialid ?? 'None'],
 ];
 echo html_writer::table($table);

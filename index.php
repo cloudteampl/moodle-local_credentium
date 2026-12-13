@@ -27,6 +27,8 @@ require_once($CFG->libdir . '/adminlib.php');
 require_once($CFG->libdir . '/tablelib.php');
 require_once(__DIR__ . '/lib.php');
 
+use local_credentium\local\approval;
+
 $action = optional_param('action', '', PARAM_ALPHA);
 $id = optional_param('id', 0, PARAM_INT);
 $page = optional_param('page', 0, PARAM_INT);
@@ -70,6 +72,28 @@ if ($action === 'retry' && $id) {
         );
     }
 
+    // The status may have changed since the report was opened.
+    if (!approval::may_resend($issuance)) {
+        redirect(
+            new moodle_url('/local/credentium/index.php'),
+            get_string('retrynotallowed', 'local_credentium'),
+            null,
+            \core\output\notification::NOTIFY_ERROR
+        );
+    }
+
+    // An approver said no to this one, so asking again has to be deliberate.
+    if ($issuance->status === approval::ISSUANCE_REJECTED && !optional_param('confirm', 0, PARAM_BOOL)) {
+        echo $OUTPUT->header();
+        echo $OUTPUT->confirm(
+            get_string('approvalresendconfirm', 'local_credentium'),
+            new moodle_url($PAGE->url, ['action' => 'retry', 'id' => $id, 'confirm' => 1, 'sesskey' => sesskey()]),
+            new moodle_url('/local/credentium/index.php')
+        );
+        echo $OUTPUT->footer();
+        exit;
+    }
+
     // Smart retry: Refresh grade if NULL and sendgrade is enabled.
     $courseconfig = local_credentium_get_course_config($issuance->courseid);
     $sendgrade = $courseconfig && !empty($courseconfig->sendgrade);
@@ -111,6 +135,21 @@ if ($action === 'retry' && $id) {
 echo $OUTPUT->header();
 echo local_credentium_report_tabs('issuances');
 
+// Shown only where requests need approval, so nothing changes for everybody else.
+$approvalstatuses = [approval::ISSUANCE_AWAITING, approval::ISSUANCE_REJECTED, approval::ISSUANCE_EXPIRED];
+[$insql, $inparams] = $DB->get_in_or_equal($approvalstatuses);
+$approvalcounts = $DB->get_records_sql_menu(
+    "SELECT status, COUNT(*) FROM {local_credentium_issuances} WHERE status $insql GROUP BY status",
+    $inparams
+);
+$showapprovals = !empty($approvalcounts) || in_array($filter, $approvalstatuses, true);
+if (!empty($approvalcounts[approval::ISSUANCE_AWAITING])) {
+    echo $OUTPUT->notification(
+        get_string('report_awaitingapproval', 'local_credentium', $approvalcounts[approval::ISSUANCE_AWAITING]),
+        \core\output\notification::NOTIFY_INFO
+    );
+}
+
     // Add buttons for processing credentials and refreshing the page.
     echo html_writer::start_div('mb-3');
 
@@ -150,6 +189,11 @@ echo local_credentium_report_tabs('issuances');
     'failed' => get_string('status_failed', 'local_credentium'),
     'retrying' => get_string('status_retrying', 'local_credentium'),
     ];
+    if ($showapprovals) {
+        foreach ($approvalstatuses as $approvalstatus) {
+            $statusoptions[$approvalstatus] = get_string('status_' . $approvalstatus, 'local_credentium');
+        }
+    }
     echo html_writer::select($statusoptions, 'filter', $filter, null, ['class' => 'form-control']);
     echo html_writer::end_div();
 
@@ -226,8 +270,9 @@ echo local_credentium_report_tabs('issuances');
 
     $select = "lci.id, lci.userid, lci.courseid, lci.templateid, lci.status, lci.grade, lci.timecreated,
            lci.timemodified, lci.attempts, lci.errorcode, lci.errormessage, lci.credentialid,
-           u.firstname, u.lastname, u.email, c.fullname as coursename";
-    $from = "{local_credentium_issuances} lci JOIN {user} u ON u.id = lci.userid JOIN {course} c ON c.id = lci.courseid";
+           lcc.approvalexpires, u.firstname, u.lastname, u.email, c.fullname as coursename";
+    $from = "{local_credentium_issuances} lci JOIN {user} u ON u.id = lci.userid JOIN {course} c ON c.id = lci.courseid
+         LEFT JOIN {local_credentium_claims} lcc ON lcc.userid = lci.userid AND lcc.credentialkey = lci.credentialid";
     $where = "1=1";
     $params = [];
 
@@ -317,15 +362,31 @@ echo local_credentium_report_tabs('issuances');
             'data-toggle' => 'tooltip',
             ]);
         }
-        $row[] = html_writer::tag('span', $statustext, ['class' => 'badge badge-' .
+        $refused = in_array($record->status, [approval::ISSUANCE_REJECTED, approval::ISSUANCE_EXPIRED], true);
+        $statuscell = html_writer::tag('span', $statustext, ['class' => 'badge badge-' .
         ($record->status === 'issued' ? 'success' :
-        ($record->status === 'failed' ? 'danger' : 'warning'))]);
+        ($record->status === 'failed' || $refused ? 'danger' : 'warning'))]);
+        if ($record->status === approval::ISSUANCE_AWAITING && $record->approvalexpires) {
+            $deadline = userdate($record->approvalexpires, get_string('strftimedatetimeshort', 'langconfig'));
+            $statuscell .= html_writer::div(
+                get_string('approvaldeadline', 'local_credentium', $deadline),
+                'small text-muted'
+            );
+        }
+        $restorable = approval::restorable_until($record);
+        if ($restorable !== null) {
+            $statuscell .= html_writer::div(
+                get_string('resendafter', 'local_credentium', userdate($restorable, get_string('strftimedate', 'langconfig'))),
+                'small text-muted'
+            );
+        }
+        $row[] = $statuscell;
 
         $row[] = $record->grade ?? '-';
         $row[] = userdate($record->timecreated);
 
         $actions = [];
-        if ($record->status === 'failed' || $record->status === 'pending' || $record->status === 'retrying') {
+        if (approval::may_resend($record)) {
             $retryurl = new moodle_url($PAGE->url, ['action' => 'retry', 'id' => $record->id, 'sesskey' => sesskey()]);
             $actions[] = html_writer::link($retryurl, get_string('retry', 'local_credentium'), [
                 'class' => 'btn btn-sm btn-warning',
@@ -350,7 +411,9 @@ echo local_credentium_report_tabs('issuances');
         SUM(CASE WHEN lci.status = 'issued' THEN 1 ELSE 0 END) as issued,
         SUM(CASE WHEN lci.status = 'pending' THEN 1 ELSE 0 END) as pending,
         SUM(CASE WHEN lci.status = 'failed' THEN 1 ELSE 0 END) as failed,
-        SUM(CASE WHEN lci.status = 'retrying' THEN 1 ELSE 0 END) as retrying
+        SUM(CASE WHEN lci.status = 'retrying' THEN 1 ELSE 0 END) as retrying,
+        SUM(CASE WHEN lci.status = 'awaitingapproval' THEN 1 ELSE 0 END) as awaiting,
+        SUM(CASE WHEN lci.status IN ('approvalrejected', 'approvalexpired') THEN 1 ELSE 0 END) as notapproved
     FROM $from
     WHERE $where
 ", $params);
@@ -382,6 +445,20 @@ echo local_credentium_report_tabs('issuances');
     echo html_writer::tag('h3', $stats->failed ?? 0, ['style' => 'color: #dc3545;']);
     echo html_writer::tag('p', get_string('status_failed', 'local_credentium'));
     echo html_writer::end_div();
+
+    if ($showapprovals) {
+        // Awaiting approval.
+        echo html_writer::start_div('');
+        echo html_writer::tag('h3', $stats->awaiting ?? 0, ['style' => 'color: #ffc107;']);
+        echo html_writer::tag('p', get_string('status_awaitingapproval', 'local_credentium'));
+        echo html_writer::end_div();
+
+        // Rejected or expired.
+        echo html_writer::start_div('');
+        echo html_writer::tag('h3', $stats->notapproved ?? 0, ['style' => 'color: #dc3545;']);
+        echo html_writer::tag('p', get_string('notapproved', 'local_credentium'));
+        echo html_writer::end_div();
+    }
 
     echo html_writer::end_div();
     echo html_writer::end_div();

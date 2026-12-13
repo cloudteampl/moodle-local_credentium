@@ -228,6 +228,19 @@ final class approval_test extends \advanced_testcase {
         $this->assertSame('issued', $this->reload($issuance)->status);
     }
 
+    public function test_the_yearly_cleanup_keeps_a_request_that_still_waits(): void {
+        global $DB;
+        $waiting = $this->issuance(approval::ISSUANCE_AWAITING, 'rq-1', time() + DAYSECS);
+        $this->issuance(approval::ISSUANCE_REJECTED, 'rq-2', time() + DAYSECS);
+        $DB->set_field('local_credentium_issuances', 'timecreated', time() - 400 * DAYSECS);
+
+        ob_start();
+        (new \local_credentium\task\cleanup_old_issuances())->execute();
+        ob_end_clean();
+
+        $this->assertEquals([$waiting->id], $DB->get_fieldset_select('local_credentium_issuances', 'id', ''));
+    }
+
     public function test_a_deleted_course_does_not_stop_the_decision(): void {
         global $DB;
         $issuance = $this->issuance(approval::ISSUANCE_AWAITING, 'rq-1', time() + DAYSECS);
