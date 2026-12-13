@@ -121,7 +121,7 @@ When a credential is issued, the following data is sent to Credentium® API:
 ### Fresh Installation
 
 1. Download the latest release ZIP from [GitHub Releases](https://github.com/cloudteampl/moodle-local_credentium/releases)
-2. Extract to `{moodle_root}/local/credentium/`
+2. Extract to `{moodle_root}/local/credentium/` (Moodle 4.5) or `{moodle_root}/public/local/credentium/` (Moodle 5.1 and later)
 3. Visit **Site Administration > Notifications** to complete installation
 4. Configure global settings at **Site Administration > Plugins > Local plugins > Credentium®**
 
@@ -166,7 +166,7 @@ The plugin defines six capabilities to control access to different features.
   - Test API connection
   - Process pending credentials and check claim statuses on demand
 - **Context**: System-level only
-- **Default assignment**: The roles that have `moodle/site:config` when the plugin is installed; normally none, so only site administrators
+- **Default assignment**: None, so only site administrators. Give it only to people who may decide where learners' data is sent: it lets them change the API address
 
 #### `local/credentium:managecourse`
 - **Purpose**: Configure credential issuance for individual courses
@@ -184,7 +184,7 @@ The plugin defines six capabilities to control access to different features.
 - **Purpose**: Configure category-specific API credentials (multi-tenant mode)
 - **Grants access to**:
   - Category > Credentium® Category Settings page (`/local/credentium/category_settings.php`)
-  - Enable Credentium for entire category
+  - Switch Credentium on or off for an entire category, or let it follow its parent category
   - Configure category-specific API URL and API Key (encrypted)
   - Choose between global or custom API credentials
   - Pause all credential issuance for category
@@ -259,7 +259,8 @@ The plugin includes a CLI script to automatically create a "Credentium Course Ma
 
 ```bash
 cd /path/to/moodle
-php local/credentium/cli/create_role.php
+php local/credentium/cli/create_role.php          # Moodle 4.5
+php public/local/credentium/cli/create_role.php   # Moodle 5.1 and later
 ```
 
 This creates a role with:
@@ -323,7 +324,7 @@ When **category mode** is enabled:
 **Requires:** `local/credentium:managecategory` capability
 **Availability:** Only when category mode is enabled
 
-- **Enable Credentium for this category**: Make Credentium available for courses in this category. Switched off, its courses issue nothing, whatever the parent category or the global settings say
+- **Credentium in this category**: *Same as the parent category* (the default; without one that has settings of its own, the global settings apply), *On, with its own settings*, or *Off*: its courses and subcategories issue nothing, whatever the parent category or the global settings say
 - **API Credentials Source**: Choose between global credentials or custom category-specific credentials
 - **API URL**: Category-specific Credentium® endpoint (when using custom credentials)
 - **API Key**: Category-specific authentication key (encrypted at rest)

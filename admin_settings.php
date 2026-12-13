@@ -85,7 +85,8 @@ class local_credentium_admin_settings_form extends moodleform {
 
         // API URL.
         $mform->addElement('text', 'apiurl', get_string('apiurl', 'local_credentium'), ['size' => 60]);
-        $mform->setType('apiurl', PARAM_URL);
+        // Raw, so that a mistyped address is an error and not taken for an empty one.
+        $mform->setType('apiurl', PARAM_RAW_TRIMMED);
         $mform->addHelpButton('apiurl', 'apiurl_global', 'local_credentium');
         $mform->hideIf('apiurl', 'enabled', 'notchecked');
 
@@ -229,7 +230,7 @@ class local_credentium_admin_settings_form extends moodleform {
                 // Validate API URL (required when not using category mode).
                 if (empty($data['apiurl'])) {
                     $errors['apiurl'] = get_string('required');
-                } else if (!filter_var($data['apiurl'], FILTER_VALIDATE_URL)) {
+                } else if (!settings::is_valid_url($data['apiurl'])) {
                     $errors['apiurl'] = get_string('error:invalidapiurl', 'local_credentium');
                 }
 
@@ -241,13 +242,14 @@ class local_credentium_admin_settings_form extends moodleform {
                 }
             } else {
                 // When category mode is enabled, validate URL format if provided (but not required).
-                if (!empty($data['apiurl']) && !filter_var($data['apiurl'], FILTER_VALIDATE_URL)) {
+                if (!empty($data['apiurl']) && !settings::is_valid_url($data['apiurl'])) {
                     $errors['apiurl'] = get_string('error:invalidapiurl', 'local_credentium');
                 }
             }
 
             if (
-                !empty($data['apiurl']) && empty($data['apikey']) && local_credentium_get_global_apikey() !== ''
+                empty($errors['apiurl']) && !empty($data['apiurl']) && empty($data['apikey'])
+                    && local_credentium_get_global_apikey() !== ''
                     && settings::key_needed_again((string) get_config('local_credentium', 'apiurl'), $data['apiurl'])
             ) {
                 $errors['apikey'] = get_string('error:keyneededagain', 'local_credentium');
@@ -286,7 +288,10 @@ $mform->set_data($config);
 
 // Handle form submission.
 if ($mform->is_cancelled()) {
-    redirect(new moodle_url('/admin/plugins.php', ['subtype' => 'local']));
+    // The list of plugins is for site administrators only.
+    redirect(has_capability('moodle/site:config', context_system::instance())
+        ? new moodle_url('/admin/plugins.php', ['subtype' => 'local'])
+        : new moodle_url('/'));
 } else if ($data = $mform->get_data()) {
     settings::save_global($data);
 

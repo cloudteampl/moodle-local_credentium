@@ -33,6 +33,13 @@ namespace local_credentium\local;
  * retention period.
  */
 class settings {
+    /** @var string State of a category: whatever applies to its parent applies to it. */
+    public const CATEGORY_INHERITS = 'inherit';
+    /** @var string State of a category: on, with settings of its own. */
+    public const CATEGORY_ON = 'on';
+    /** @var string State of a category: off, whatever applies to its parent. */
+    public const CATEGORY_OFF = 'off';
+
     /**
      * Store the global settings form.
      *
@@ -78,7 +85,12 @@ class settings {
      * @return void
      */
     public static function save_category(int $categoryid, \stdClass $data): void {
-        $config = (object) ['categoryid' => $categoryid, 'enabled' => (int) !empty($data->enabled)];
+        $state = $data->state ?? self::CATEGORY_INHERITS;
+        $config = (object) [
+            'categoryid' => $categoryid,
+            'enabled' => (int) ($state === self::CATEGORY_ON),
+            'inheritparent' => (int) ($state === self::CATEGORY_INHERITS),
+        ];
         if ($config->enabled) {
             $config->paused = (int) !empty($data->paused);
             $config->ratelimit = (int) ($data->ratelimit ?? 0) ?: null;
@@ -101,6 +113,40 @@ class settings {
     }
 
     /**
+     * State of a category, for its settings form.
+     *
+     * @param \stdClass|bool $config Category configuration, false when it has none.
+     * @return string One of the CATEGORY_* constants.
+     */
+    public static function category_state($config): string {
+        if (!$config || !empty($config->inheritparent)) {
+            return self::CATEGORY_INHERITS;
+        }
+        return empty($config->enabled) ? self::CATEGORY_OFF : self::CATEGORY_ON;
+    }
+
+    /**
+     * Delete the configuration, and with it the API key, of a category that is gone.
+     *
+     * Kept, switched off, for as long as learners have credentials that were requested with
+     * it: those can be claimed, and opened in the wallet, only with the same key.
+     *
+     * @param int $categoryid Deleted category.
+     * @return void
+     */
+    public static function forget_category(int $categoryid): void {
+        global $DB;
+        $needed = $DB->record_exists(claimable::TABLE, ['keycategoryid' => $categoryid])
+            || $DB->record_exists('local_credentium_issuances', ['categoryid' => $categoryid])
+            || $DB->record_exists('local_credentium_issuances', ['keycategoryid' => $categoryid]);
+        if ($needed) {
+            $DB->set_field('local_credentium_category_config', 'enabled', 0, ['categoryid' => $categoryid]);
+        } else {
+            $DB->delete_records('local_credentium_category_config', ['categoryid' => $categoryid]);
+        }
+    }
+
+    /**
      * Store the settings form of a course.
      *
      * @param int $courseid Course whose permissions were checked, never one named by the form.
@@ -118,6 +164,18 @@ class settings {
             $config->sendgrade = (int) !empty($data->sendgrade);
         }
         local_credentium_save_course_config($config);
+    }
+
+    /**
+     * Whether an API address can be used as it was typed.
+     *
+     * @param string $url Address.
+     * @return bool
+     */
+    public static function is_valid_url(string $url): bool {
+        return preg_match('~^https?://~i', $url)
+            && filter_var($url, FILTER_VALIDATE_URL) !== false
+            && clean_param($url, PARAM_URL) === $url;
     }
 
     /**

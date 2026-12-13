@@ -61,9 +61,12 @@ class provider implements
                 'userid' => 'privacy:metadata:local_credentium_issuances:userid',
                 'courseid' => 'privacy:metadata:local_credentium_issuances:courseid',
                 'credentialid' => 'privacy:metadata:local_credentium_issuances:credentialid',
+                'categoryid' => 'privacy:metadata:local_credentium_issuances:categoryid',
                 'templateid' => 'privacy:metadata:local_credentium_issuances:templateid',
                 'status' => 'privacy:metadata:local_credentium_issuances:status',
                 'grade' => 'privacy:metadata:local_credentium_issuances:grade',
+                'attempts' => 'privacy:metadata:local_credentium_issuances:attempts',
+                'errorcode' => 'privacy:metadata:local_credentium_issuances:errormessage',
                 'errormessage' => 'privacy:metadata:local_credentium_issuances:errormessage',
                 'timecompleted' => 'privacy:metadata:local_credentium_issuances:timecompleted',
                 'timecreated' => 'privacy:metadata:local_credentium_issuances:timecreated',
@@ -84,7 +87,9 @@ class provider implements
                 'remotestatus' => 'privacy:metadata:local_credentium_claims:remotestatus',
                 'approvalstate' => 'privacy:metadata:local_credentium_claims:approvalstate',
                 'approvalexpires' => 'privacy:metadata:local_credentium_claims:approvalexpires',
+                'dismissed' => 'privacy:metadata:local_credentium_claims:dismissed',
                 'timecreated' => 'privacy:metadata:local_credentium_claims:timecreated',
+                'timechecked' => 'privacy:metadata:local_credentium_claims:timechecked',
             ],
             'privacy:metadata:local_credentium_claims'
         );
@@ -275,6 +280,7 @@ class provider implements
                             'approvalexpires' => $claim->approvalexpires
                                 ? transform::datetime($claim->approvalexpires)
                                 : null,
+                            'dismissed' => transform::yesno($claim->dismissed),
                             'timecreated' => transform::datetime($claim->timecreated),
                         ];
                     }

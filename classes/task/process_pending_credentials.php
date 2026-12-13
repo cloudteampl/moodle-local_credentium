@@ -47,7 +47,9 @@ class process_pending_credentials extends \core\task\scheduled_task {
      * Execute the task.
      */
     public function execute() {
-        global $DB;
+        global $CFG, $DB;
+        require_once($CFG->dirroot . '/local/credentium/lib.php');
+        local_credentium_reload_config();
 
         if (!get_config('local_credentium', 'enabled')) {
             mtrace('Credentium integration is disabled.');

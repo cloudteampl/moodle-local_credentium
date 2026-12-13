@@ -33,6 +33,11 @@ $existingrole = $DB->get_record('role', ['shortname' => 'credentiumcoursemanager
 if ($existingrole) {
     $roleid = $existingrole->id;
     cli_writeln("Role 'Credentium Course Manager' already exists (ID: {$roleid}); checking its capabilities.");
+    if ($existingrole->archetype === 'editingteacher') {
+        // Set by earlier versions of this script.
+        $DB->set_field('role', 'archetype', '', ['id' => $roleid]);
+        cli_writeln('Removed its teacher archetype.');
+    }
 } else {
     cli_writeln("Creating 'Credentium Course Manager' role...");
 

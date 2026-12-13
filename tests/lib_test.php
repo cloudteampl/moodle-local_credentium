@@ -25,6 +25,8 @@
 
 namespace local_credentium;
 
+use local_credentium\local\claimable;
+
 defined('MOODLE_INTERNAL') || die();
 
 global $CFG;
@@ -261,7 +263,7 @@ final class lib_test extends \advanced_testcase {
 
         // What was issued before can still be tracked and claimed.
         \local_credentium\local\claim_config::reset_cache();
-        $this->assertNotNull(\local_credentium\local\claim_config::for_course((int) $course->id));
+        $this->assertNotNull(\local_credentium\local\claim_config::for_row((object) ['courseid' => $course->id]));
     }
 
     /**
@@ -309,5 +311,21 @@ final class lib_test extends \advanced_testcase {
         $this->assertFalse(local_credentium_get_category_config($unused->id));
         // Learners can still claim what was issued with this one.
         $this->assertSame('tenant.key', local_credentium_get_category_config($used->id)->apikey);
+
+        // As long as the plugin follows a credential, also without its issuance.
+        claimable::record_candidate(2, 'rq-1', null, 1);
+        claimable::remember_key($DB->get_record(claimable::TABLE, ['credentialkey' => 'rq-1']), (int) $used->id);
+        $DB->delete_records('local_credentium_issuances');
+        $cleanup = static function (): void {
+            ob_start();
+            (new \local_credentium\task\cleanup_old_issuances())->execute();
+            ob_end_clean();
+        };
+        $cleanup();
+        $this->assertSame('tenant.key', local_credentium_get_category_config($used->id)->apikey);
+
+        $DB->delete_records(claimable::TABLE);
+        $cleanup();
+        $this->assertFalse(local_credentium_get_category_config($used->id));
     }
 }

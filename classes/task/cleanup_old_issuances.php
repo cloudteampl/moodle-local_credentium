@@ -25,6 +25,7 @@
 namespace local_credentium\task;
 
 use local_credentium\local\approval;
+use local_credentium\local\settings;
 
 /**
  * Cleanup old issuance records task.
@@ -51,6 +52,27 @@ class cleanup_old_issuances extends \core\task\scheduled_task {
      * completing the course again would request a second credential.
      */
     public function execute() {
+        global $DB;
+        $this->delete_issuances();
+
+        // Keys of deleted categories that no credential depends on any more.
+        $orphans = $DB->get_fieldset_sql(
+            'SELECT cfg.categoryid
+               FROM {local_credentium_category_config} cfg
+          LEFT JOIN {course_categories} cat ON cat.id = cfg.categoryid
+              WHERE cat.id IS NULL'
+        );
+        foreach ($orphans as $categoryid) {
+            settings::forget_category((int) $categoryid);
+        }
+    }
+
+    /**
+     * Delete the issuance records whose retention period is over.
+     *
+     * @return void
+     */
+    private function delete_issuances(): void {
         global $DB;
 
         // Get the configured retention period (in seconds).

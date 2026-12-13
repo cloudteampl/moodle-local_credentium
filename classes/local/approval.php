@@ -58,7 +58,7 @@ class approval {
     /** @var string Issuance status: nobody decided in time. */
     public const ISSUANCE_EXPIRED = 'approvalexpired';
 
-    /** @var string Error code of a failed issuance that Credentium may have accepted all the same. */
+    /** @var string Error code of an issuance that was sent, but whose answer is not known. */
     public const ERROR_UNANSWERED = 'NO_ANSWER';
 
     /**
@@ -241,11 +241,14 @@ class approval {
     /**
      * Whether the last request was sent without learning if Credentium accepted it.
      *
+     * That includes one that is being sent at this moment.
+     *
      * @param \stdClass $issuance Issuance record.
      * @return bool
      */
-    private static function is_unanswered(\stdClass $issuance): bool {
-        return $issuance->status === 'failed' && $issuance->errorcode === self::ERROR_UNANSWERED;
+    public static function is_unanswered(\stdClass $issuance): bool {
+        return ($issuance->status === 'failed' || self::may_submit($issuance))
+            && $issuance->errorcode === self::ERROR_UNANSWERED;
     }
 
     /**

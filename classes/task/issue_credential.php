@@ -121,7 +121,8 @@ class issue_credential extends \core\task\adhoc_task {
         $found = [];
         $tasks = $DB->get_recordset_select(
             'task_adhoc',
-            "classname = :classname AND $select",
+            // One without attempts left stays in the table for weeks, but never runs again.
+            "classname = :classname AND (attemptsavailable IS NULL OR attemptsavailable > 0) AND $select",
             $params + ['classname' => '\\' . self::class],
             'id DESC',
             'id, customdata'
@@ -148,8 +149,14 @@ class issue_credential extends \core\task\adhoc_task {
      */
     public static function resend(int $issuanceid, bool $queue = true): bool {
         global $DB;
+        $issuance = $DB->get_record('local_credentium_issuances', ['id' => $issuanceid]);
+        $learnerlock = $issuance ? self::lock_learner((int) $issuance->courseid, (int) $issuance->userid, 5) : false;
+        if (!$learnerlock) {
+            return false;
+        }
         $lock = self::lock($issuanceid, 5);
         if (!$lock) {
+            $learnerlock->release();
             return false;
         }
         try {
@@ -163,6 +170,7 @@ class issue_credential extends \core\task\adhoc_task {
                 'id' => $issuance->id,
                 'status' => 'pending',
                 'templateid' => $template ?: $issuance->templateid,
+                'credentialid' => null,
                 'attempts' => 0,
                 'errorcode' => null,
                 'errormessage' => null,
@@ -170,6 +178,7 @@ class issue_credential extends \core\task\adhoc_task {
             ]);
         } finally {
             $lock->release();
+            $learnerlock->release();
         }
         if ($queue) {
             self::queue($issuanceid);
@@ -187,6 +196,18 @@ class issue_credential extends \core\task\adhoc_task {
     private static function lock(int $issuanceid, int $timeout) {
         $factory = \core\lock\lock_config::get_lock_factory('local_credentium');
         return $factory->get_lock('issuance_' . $issuanceid, $timeout, self::LOCK_LIFETIME);
+    }
+
+    /**
+     * Lock the decision whether a learner gets a (new) request for a course.
+     *
+     * @param int $courseid Course.
+     * @param int $userid Learner.
+     * @param int $timeout Seconds to wait for it.
+     * @return \core\lock\lock|bool The lock, or false.
+     */
+    public static function lock_learner(int $courseid, int $userid, int $timeout) {
+        return \core\lock\lock_config::get_lock_factory('local_credentium')->get_lock("issue_{$courseid}_{$userid}", $timeout);
     }
 
     /**
@@ -232,13 +253,9 @@ class issue_credential extends \core\task\adhoc_task {
         // does not load it on its own.
         require_once($CFG->libdir . '/completionlib.php');
 
-        mtrace('Credentium: Starting issue_credential task execution');
+        local_credentium_reload_config();
 
-        if (!local_credentium_is_enabled()) {
-            // It keeps its status; process_pending_credentials gives it a new task later on.
-            mtrace('Credentium is switched off; nothing is sent.');
-            return;
-        }
+        mtrace('Credentium: Starting issue_credential task execution');
 
         $data = $this->get_custom_data();
         if (empty($data->issuanceid)) {
@@ -268,6 +285,14 @@ class issue_credential extends \core\task\adhoc_task {
             return;
         }
 
+        if (!local_credentium_is_enabled()) {
+            // As "pending" it gets a new task once the plugin is on again, however long that
+            // takes. A retry is given up after a while.
+            $DB->set_field('local_credentium_issuances', 'status', 'pending', ['id' => $issuance->id]);
+            mtrace('Credentium is switched off; nothing is sent.');
+            return;
+        }
+
         // Get user and course.
         $user = $DB->get_record('user', ['id' => $issuance->userid]);
         $course = $DB->get_record('course', ['id' => $issuance->courseid]);
@@ -275,6 +300,18 @@ class issue_credential extends \core\task\adhoc_task {
         if (!$user || !$course) {
             mtrace("Error: User or course not found for issuance {$issuance->id}.");
             $this->mark_failed($issuance, 'USER_OR_COURSE_NOT_FOUND', 'User or course not found');
+            return;
+        }
+
+        if (approval::is_unanswered($issuance)) {
+            mtrace("ERROR: The process that sent issuance {$issuance->id} ended before the answer was stored.");
+            $this->mark_failed(
+                $issuance,
+                approval::ERROR_UNANSWERED,
+                get_string('error:noanswer', 'local_credentium'),
+                $user,
+                $course
+            );
             return;
         }
 
@@ -299,10 +336,13 @@ class issue_credential extends \core\task\adhoc_task {
         mtrace("  - Category ID: " . ($courseconfig->categoryid ?? 'global'));
         mtrace("  - Paused: " . ($courseconfig->paused ?? 0));
 
+        // Requests that have failed so far.
+        $failed = (int) ($data->failures ?? 0);
+
         // Check if category is paused.
         if (!empty($courseconfig->paused)) {
             mtrace("Issuance paused for category {$courseconfig->categoryid}. Rescheduling in 1 hour.");
-            self::insert_task((int) $issuance->id, HOURSECS);
+            self::queue((int) $issuance->id, HOURSECS, $failed, (int) $this->get_id());
             return;
         }
 
@@ -310,7 +350,7 @@ class issue_credential extends \core\task\adhoc_task {
         if (!empty($courseconfig->ratelimit)) {
             if (!$this->check_rate_limit($courseconfig->categoryid, $courseconfig->ratelimit)) {
                 mtrace("Rate limit exceeded for category {$courseconfig->categoryid}. Rescheduling in 10 minutes.");
-                self::insert_task((int) $issuance->id, 10 * MINSECS);
+                self::queue((int) $issuance->id, 10 * MINSECS, $failed, (int) $this->get_id());
                 return;
             }
         }
@@ -410,8 +450,9 @@ class issue_credential extends \core\task\adhoc_task {
         }
 
         // The course may have moved since it was completed. Recorded, because the rate limit
-        // counts by it and only these credentials can ask about the request later.
+        // counts by the category, and only the same credentials can ask about the request later.
         $issuance->categoryid = $courseconfig->categoryid;
+        $issuance->keycategoryid = $courseconfig->keycategoryid;
 
         // Increment attempt counter.
         $issuance->attempts++;
@@ -446,6 +487,15 @@ class issue_credential extends \core\task\adhoc_task {
                 }
             }
 
+            // From here on Credentium may have the request. Should this process be killed before
+            // the answer is stored, the next one has to know that.
+            $DB->set_field(
+                'local_credentium_issuances',
+                'errorcode',
+                approval::ERROR_UNANSWERED,
+                ['id' => $issuance->id]
+            );
+
             // Issue credential.
             mtrace("Calling API to issue credential with template ID: {$issuance->templateid}");
             $response = $client->issue_credential($issuance->templateid, $user, $course, $additionaldata);
@@ -474,7 +524,7 @@ class issue_credential extends \core\task\adhoc_task {
 
             // Check if we should retry. Counted apart from $issuance->attempts, which waiting
             // for the grade uses up as well.
-            $failures = (int) ($this->get_custom_data()->failures ?? 0) + 1;
+            $failures = $failed + 1;
             if ($failures < self::MAX_API_FAILURES) {
                 // Update status to retrying.
                 $issuance->status = 'retrying';

@@ -25,6 +25,10 @@
 defined('MOODLE_INTERNAL') || die();
 
 // Not only for site administrators: each page checks its own capability.
+// Moodle 4.5 has this category for site administrators only.
+if (!$ADMIN->locate('localplugins')) {
+    $ADMIN->add('modules', new admin_category('localplugins', new lang_string('localplugins')));
+}
 $ADMIN->add('localplugins', new admin_externalpage(
     'local_credentium',
     get_string('pluginname', 'local_credentium'),

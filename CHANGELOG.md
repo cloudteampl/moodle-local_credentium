@@ -21,9 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - An expired request can be restored in Credentium® for 30 days. The plugin keeps
     following it, and does not let it be sent again, until Credentium® has confirmed
     after that time that it was not restored, so a learner cannot end up with two
-    credentials. Completing the course again does not send a new request while an
-    earlier one is waiting, rejected or restorable, and the cleanup of old records
-    leaves such requests alone.
+    credentials. The cleanup of old records leaves requests alone that are waiting or
+    can still be restored.
+  - Completing the course again does not send a new request while an earlier one is
+    waiting, rejected or restorable.
   - A rejected request can be sent again only by hand, after a confirmation.
   - **Retry** is no longer offered on an old record when the learner has a newer
     request for the same course that is under way or led to a credential.
@@ -44,7 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   during a pause used to be ignored for good; they are now sent after it.
 - **Switching a category off really stops its courses.** They used to fall back to
   the parent category or to the global API credentials (#1). Learners can still claim
-  what they already have.
+  what they already have. In place of the "Enable" box, the category settings now offer
+  three choices: the same as the parent category, on with its own settings, or off.
 - **Retry** sends the template that the course uses now, so a wrong template can be
   corrected.
 - When Credentium® gives no readable answer, the plugin no longer sends the request
@@ -52,7 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that in Credentium® before it is sent again.
 - `local/credentium:manage` now opens the global settings, *Process pending* and
   *Check status now*. Before, only site administrators could use them, whatever the
-  role said. Managers can open both reports from the administration menu.
+  role said. No role gets this capability by default any more. Managers can open both
+  reports from the administration menu.
 - The "Use category API credentials" box is gone from the course settings. It had no
   effect.
 - `process_single.php` was removed; the debug page of an issuance does the same.
@@ -72,12 +75,17 @@ Issuing:
 - A pause, a new API key or any other change reaches running cron processes at once.
 - The hourly rate limit also counts credentials from before category mode.
 - An error after Credentium® had accepted a request (for example while notifying the
-  learner) could send the request a second time.
+  learner) could send the request a second time. So could a server that went down at
+  that moment.
+- **Retry** works again for a credential whose background task had used up all its
+  attempts.
 - A deleted course no longer makes the task fail again and again.
 
 Claiming:
 - Claim status and claim links use the credentials that the credential was requested
-  with, also after the course was moved or deleted or category mode was switched on.
+  with, also after the course was moved or deleted, category mode was switched on, or a
+  category got credentials of its own. For older credentials the plugin finds out which
+  ones those were.
 - A credential that Credentium® could create only at a later attempt now reaches the
   learner. The report says when Credentium® could not create one.
 - Learners get messages in their own language, and `&` in a course name is readable.
@@ -85,6 +93,8 @@ Claiming:
 Settings and reports:
 - **Switching the plugin, a category or a course off no longer erases its other
   settings**, such as the API key or the template.
+- A mistyped API address is reported. With category mode on, it used to erase the saved
+  address.
 - *Refresh templates* really asks Credentium®, and no longer hides templates.
 - Course settings say when the templates cannot be loaded, and keep the one in use.
   API errors are no longer printed above the page.
@@ -95,7 +105,8 @@ Settings and reports:
   credentials of deleted courses.
 - The credential details page (`view.php`) no longer fails on graded credentials.
 - `cli/create_role.php` also grants `moodle/course:view`, without which the role could
-  not open the settings. It no longer makes the role inherit a teacher's capabilities.
+  not open the settings. It no longer makes the role inherit a teacher's capabilities;
+  run it again to correct an existing role.
 - The privacy declaration lists everything that is stored, and the export names the
   right template.
 
@@ -106,21 +117,30 @@ Settings and reports:
   server requires entering the key again.
 - The global API key is no longer sent to the address of a category that has no key of
   its own.
-- The API key of a deleted category is removed, unless credentials issued with it can
-  still be claimed.
+- The API key of a deleted category is removed as soon as no learner has a credential
+  that was requested with it. Until then it is needed to claim and open them.
 - Template titles, course names and API error messages are escaped on all pages.
 - The build workflows use pinned, current versions of their actions.
 
 ### Upgrade notes
-- Adds `approvalstate` and `approvalexpires` to `local_credentium_claims` and
-  `timesubmitted` to `local_credentium_issuances`. No settings to change.
+- Adds `approvalstate`, `approvalexpires` and `keycategoryid` to
+  `local_credentium_claims`, `timesubmitted` and `keycategoryid` to
+  `local_credentium_issuances`, and `inheritparent` to
+  `local_credentium_category_config`.
+- Credentials that Credentium® had accepted, but that an error afterwards left as
+  pending, retrying or failed, become *Issued*. Surplus background tasks are removed.
 - Upgrade to this version **before** approval is switched on for an organisation
   that issues through Moodle. Earlier versions report a credential as issued while
   it is still waiting, and never learn that it was rejected.
 - **Look at the report after the upgrade**, filtered by *Retrying*: records older than
   7 days are not sent by themselves. Use **Retry** for those that are still needed.
-- If courses in a switched-off category should go on issuing, switch that category on
-  and choose the global or its own credentials.
+- **If you use category mode, check the categories whose "Enable" box is not ticked.**
+  They are now really off, together with their subcategories. If courses there should go
+  on issuing with the parent category's or the global credentials, choose *Same as the
+  parent category* in the category settings.
+- **Check who has `local/credentium:manage`** (Site administration > Users > Permissions >
+  Check system permissions). It had no effect before; now its holders can change the API
+  address and key. Roles created from, or reset to, the Manager archetype may have it.
 
 ## [3.2.1] - 2026-11-04
 

@@ -76,7 +76,8 @@ jobs:
 
           1. Download the ZIP file below.
           2. In Moodle: Site Administration > Plugins > Install plugins > upload the ZIP.
-          3. Or extract it to \`{moodle_root}/local/credentium/\`.
+          3. Or extract it to \`{moodle_root}/local/credentium/\` (Moodle 4.5) or
+             \`{moodle_root}/public/local/credentium/\` (Moodle 5.1 and later).
           4. Visit Site Administration > Notifications to complete installation.
 
           ### Checksums

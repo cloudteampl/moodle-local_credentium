@@ -25,6 +25,8 @@
 namespace local_credentium;
 
 use local_credentium\local\approval;
+use local_credentium\local\settings;
+use local_credentium\task\issue_credential;
 
 /**
  * Event observers: create issuance records on course completion and clean up
@@ -69,9 +71,7 @@ class observer {
 
         // Acquire lock to prevent race condition duplicates.
         // NOTE: Requires site to have a working lock backend (DB lock is default and works fine).
-        $lockfactory = \core\lock\lock_config::get_lock_factory('local_credentium');
-        $lockkey = "issue_{$courseid}_{$userid}";
-        $lock = $lockfactory->get_lock($lockkey, 10); // 10 second timeout.
+        $lock = issue_credential::lock_learner((int) $courseid, (int) $userid, 10);
 
         if (!$lock) {
             local_credentium_log('Could not acquire lock, skipping', [
@@ -120,7 +120,7 @@ class observer {
             $issuance->id = $DB->insert_record('local_credentium_issuances', $issuance);
 
             // Always 15s delay for grade aggregation.
-            \local_credentium\task\issue_credential::insert_task((int) $issuance->id, 15);
+            issue_credential::insert_task((int) $issuance->id, 15);
 
             local_credentium_log('Queued credential issuance task', [
                 'issuanceid' => $issuance->id,
@@ -174,20 +174,12 @@ class observer {
     /**
      * Forget the configuration, and with it the API key, of a deleted category.
      *
-     * Kept, switched off, for as long as credentials depend on it: learners can claim those
-     * only with the key they were requested with.
-     *
      * @param \core\event\course_category_deleted $event The category deletion event.
      * @return void
      */
     public static function course_category_deleted(\core\event\course_category_deleted $event): void {
         global $DB;
-        $category = ['categoryid' => $event->objectid];
-        if ($DB->record_exists('local_credentium_issuances', $category)) {
-            $DB->set_field('local_credentium_category_config', 'enabled', 0, $category);
-        } else {
-            $DB->delete_records('local_credentium_category_config', $category);
-        }
-        $DB->delete_records('local_credentium_templates_cache', $category);
+        settings::forget_category((int) $event->objectid);
+        $DB->delete_records('local_credentium_templates_cache', ['categoryid' => $event->objectid]);
     }
 }

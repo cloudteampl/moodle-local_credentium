@@ -114,6 +114,18 @@ function local_credentium_save_course_config($config) {
 }
 
 /**
+ * Read the plugin's settings afresh the next time they are needed.
+ *
+ * Moodle keeps them in memory, and a task runner can work for half an hour: without this, it
+ * would go on issuing after the plugin was switched off, or with a key that was replaced.
+ *
+ * @return void
+ */
+function local_credentium_reload_config(): void {
+    cache_helper::invalidate_by_definition('core', 'config', [], 'local_credentium');
+}
+
+/**
  * Check if Credentium is enabled globally.
  *
  * @return bool True if enabled
@@ -274,6 +286,8 @@ function local_credentium_save_category_config($config) {
  *
  * Not cached: a task runner lives long enough to miss that a category was paused.
  *
+ * `keycategoryid` says whose credentials these are: those of that category, or the global ones (0).
+ *
  * @param int $courseid The course ID
  * @return stdClass Configuration of the nearest configured category, or the global one
  */
@@ -285,6 +299,7 @@ function local_credentium_resolve_category_config($courseid) {
         // Fall back to global config.
         $globalconfig = (object)[
             'categoryid' => null,
+            'keycategoryid' => 0,
             'apiurl' => get_config('local_credentium', 'apiurl'),
             'apikey' => local_credentium_get_global_apikey(),
             'paused' => 0,
@@ -308,6 +323,7 @@ function local_credentium_resolve_category_config($courseid) {
         // Site-level course, use global config.
         $result = (object)[
             'categoryid' => null,
+            'keycategoryid' => 0,
             'apiurl' => get_config('local_credentium', 'apiurl'),
             'apikey' => local_credentium_get_global_apikey(),
             'paused' => 0,
@@ -330,9 +346,9 @@ function local_credentium_resolve_category_config($courseid) {
     while ($category && $depth < $maxdepth) {
         $catconfig = local_credentium_get_category_config($category->id);
 
-        // The nearest configured category decides, switched on or off: one that is off must
-        // not be overruled by a parent or by the global credentials.
-        if ($catconfig) {
+        // The nearest category that does not follow its parent decides, switched on or off: one
+        // that is off must not be overruled by a parent or by the global credentials.
+        if ($catconfig && empty($catconfig->inheritparent)) {
             $own = !empty($catconfig->apiurl) && !empty($catconfig->apikey);
             local_credentium_log('resolve_category_config - Found category config', [
                 'courseid' => $courseid,
@@ -352,6 +368,7 @@ function local_credentium_resolve_category_config($courseid) {
                     'enabled' => $catconfig->enabled,
                 ];
             }
+            $catconfig->keycategoryid = $own ? (int) $category->id : 0;
             return $catconfig;
         }
 
@@ -372,6 +389,7 @@ function local_credentium_resolve_category_config($courseid) {
 
     $result = (object)[
         'categoryid' => null,
+            'keycategoryid' => 0,
         'apiurl' => get_config('local_credentium', 'apiurl'),
         'apikey' => local_credentium_get_global_apikey(),
         'paused' => 0,
@@ -421,6 +439,7 @@ function local_credentium_resolve_course_config($courseid) {
     $courseconfig->paused = $categoryconfig->paused ?? 0;
     $courseconfig->ratelimit = $categoryconfig->ratelimit ?? null;
     $courseconfig->categoryid = $categoryconfig->categoryid ?? null;
+    $courseconfig->keycategoryid = $categoryconfig->keycategoryid;
 
     local_credentium_log('resolve_course_config - Merged config', [
         'courseid' => $courseid,

@@ -281,6 +281,101 @@ final class issue_credential_test extends \advanced_testcase {
         $this->assertSame([(int) $recent->id], array_keys(issue_credential::queued()));
     }
 
+    public function test_sending_again_is_not_left_to_a_task_that_gave_up(): void {
+        global $DB;
+        $issuance = $this->issuance('failed');
+        issue_credential::insert_task((int) $issuance->id, 0);
+        // Moodle keeps such a record for weeks, but does not run it any more.
+        $DB->set_field('task_adhoc', 'attemptsavailable', 0, ['component' => 'local_credentium']);
+
+        $this->assertTrue(issue_credential::resend((int) $issuance->id));
+
+        $this->assertTrue($DB->record_exists_select(
+            'task_adhoc',
+            'component = :component AND attemptsavailable > 0',
+            ['component' => 'local_credentium']
+        ));
+    }
+
+    public function test_a_process_that_died_while_sending_does_not_lead_to_a_second_request(): void {
+        global $DB;
+        $issuance = $this->issuance();
+        $task = $this->answering(202, json_encode([
+            'status' => 'processing',
+            // Longer than the column: the answer arrives, but storing it fails.
+            'issueRequestId' => str_repeat('x', 300),
+        ]));
+        try {
+            $this->run_task($issuance, $task);
+            $this->fail('Storing the answer was expected to fail.');
+        } catch (\dml_exception $e) {
+            $this->assertSame('pending', $this->reload($issuance)->status);
+        }
+
+        $again = $this->answering(202, json_encode(['status' => 'processing', 'issueRequestId' => 'rq-2']));
+        $this->run_task($issuance, $again);
+
+        $this->assertCount(0, $again->calls);
+        $failed = $this->reload($issuance);
+        $this->assertSame(['failed', approval::ERROR_UNANSWERED], [$failed->status, $failed->errorcode]);
+        $this->assertTrue(approval::resend_is_risky($failed));
+
+        // An administrator who has looked in Credentium may still send it.
+        issue_credential::resend((int) $issuance->id, false);
+        $this->run_task($issuance, $again);
+        $this->assertSame('rq-2', $this->reload($issuance)->credentialid);
+        $this->assertNull($this->reload($issuance)->errorcode);
+    }
+
+    public function test_a_refused_request_is_not_taken_for_an_unanswered_one(): void {
+        $issuance = $this->issuance();
+        $this->run_task($issuance, $this->answering(500, 'Internal error'));
+
+        $this->assertSame('API_ERROR', $this->reload($issuance)->errorcode);
+        $this->assertFalse(approval::is_unanswered($this->reload($issuance)));
+    }
+
+    public function test_a_retry_survives_a_long_time_with_the_plugin_off(): void {
+        $issuance = $this->issuance('retrying', ['timemodified' => time() - 30 * DAYSECS]);
+        set_config('enabled', 0, 'local_credentium');
+        $this->run_task($issuance);
+        set_config('enabled', 1, 'local_credentium');
+
+        ob_start();
+        (new \local_credentium\task\process_pending_credentials())->execute();
+        ob_end_clean();
+
+        $this->assertArrayHasKey($issuance->id, issue_credential::queued());
+    }
+
+    public function test_a_running_task_runner_notices_changed_settings(): void {
+        global $DB;
+        $issuance = $this->issuance();
+        $this->assertNotEmpty(get_config('local_credentium', 'enabled'));
+        // Another process switches the plugin off: this one only has the database to learn from.
+        $DB->set_field('config_plugins', 'value', '0', ['plugin' => 'local_credentium', 'name' => 'enabled']);
+
+        $task = $this->answering(202, json_encode(['status' => 'processing', 'issueRequestId' => 'rq-1']));
+        $this->run_task($issuance, $task);
+
+        $this->assertCount(0, $task->calls);
+    }
+
+    public function test_tasks_piled_up_for_a_paused_category_become_one(): void {
+        global $DB;
+        $this->limit_category(0, 1);
+        $issuance = $this->issuance();
+        for ($i = 0; $i < 5; $i++) {
+            issue_credential::insert_task((int) $issuance->id, 0);
+        }
+
+        ob_start();
+        $this->runAdhocTasks(issue_credential::class);
+        ob_end_clean();
+
+        $this->assertSame(1, $DB->count_records('task_adhoc', ['component' => 'local_credentium']));
+    }
+
     public function test_two_runners_do_not_work_on_the_same_issuance(): void {
         global $CFG;
         // PostgreSQL and MySQL hand the same lock to the same connection twice; this one is
@@ -454,6 +549,7 @@ final class issue_credential_test extends \advanced_testcase {
     }
 
     public function test_the_credentials_in_use_are_recorded(): void {
+        global $DB;
         // The course moved to another category between the completion and the request.
         $issuance = $this->issuance('pending', ['categoryid' => null]);
         $this->limit_category(0);
@@ -461,7 +557,27 @@ final class issue_credential_test extends \advanced_testcase {
 
         $this->run_task($issuance);
 
+        $issued = $this->reload($issuance);
+        $this->assertEquals($this->course->category, $issued->categoryid);
+        $this->assertEquals($this->course->category, $issued->keycategoryid);
+        claimable::record_candidate((int) $issued->userid, 'rq-1', (int) $issued->id, (int) $issued->courseid);
+        $this->assertEquals(
+            $this->course->category,
+            $DB->get_field(claimable::TABLE, 'keycategoryid', ['credentialkey' => 'rq-1'])
+        );
+
+        // A category on the global credentials: its own ones may come later, and belong to
+        // another organisation.
+        \local_credentium\local\settings::save_category(
+            (int) $this->course->category,
+            (object) ['state' => 'on', 'credentialsource' => 'global']
+        );
+        $issuance = $this->issuance();
+        \curl::mock_response(json_encode(['status' => 'processing', 'issueRequestId' => 'rq-2']));
+        $this->run_task($issuance);
         $this->assertEquals($this->course->category, $this->reload($issuance)->categoryid);
+        $this->assertEquals(0, $this->reload($issuance)->keycategoryid);
+        $this->assertNotNull($this->reload($issuance)->keycategoryid);
     }
 
     public function test_a_deleted_course_ends_the_issuance(): void {

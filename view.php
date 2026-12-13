@@ -26,6 +26,8 @@ require_once(__DIR__ . '/../../config.php');
 require_once($CFG->libdir . '/gradelib.php');
 require_once(__DIR__ . '/lib.php');
 
+use local_credentium\local\approval;
+
 $id = required_param('id', PARAM_INT);
 
 require_login();
@@ -56,6 +58,12 @@ $template = $DB->get_field_select(
     ['templateid' => $issuance->templateid, 'categoryid' => (int) $issuance->categoryid]
 );
 
+// Why it was not approved is between the organisation and its approvers.
+$refused = in_array($issuance->status, [approval::ISSUANCE_REJECTED, approval::ISSUANCE_EXPIRED], true);
+$status = $refused && !$mayreport
+    ? get_string('mycredentials_notissued', 'local_credentium')
+    : get_string('status_' . $issuance->status, 'local_credentium');
+
 $details = [
     get_string('user') => s(fullname($user)),
     get_string('course') => $coursename === false
@@ -63,7 +71,7 @@ $details = [
         : format_string($coursename, true, ['context' => $context]),
     get_string('credentialtemplate', 'local_credentium') => s($template ?: $issuance->templateid),
     get_string('credentialid', 'local_credentium') => s($issuance->credentialid ?? '-'),
-    get_string('status', 'local_credentium') => get_string('status_' . $issuance->status, 'local_credentium'),
+    get_string('status', 'local_credentium') => $status,
 ];
 if (!is_null($issuance->grade)) {
     $gradeitem = $coursename === false ? false : grade_item::fetch_course_item($issuance->courseid);

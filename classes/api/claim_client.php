@@ -26,6 +26,7 @@ namespace local_credentium\api;
 
 use local_credentium\local\approval;
 use local_credentium\local\claim_config;
+use local_credentium\local\claimable;
 
 /**
  * Thin HTTP client for the Credentium issuer API (v2 surface).
@@ -144,14 +145,30 @@ class claim_client {
     }
 
     /**
-     * Build a client for credentials issued in a given course (honours category mode).
+     * Build a client with the credentials that a tracked credential was requested with.
+     *
+     * Where those were not recorded, Credentium is asked which of them it is.
      *
      * @param \stdClass $row Tracking row.
-     * @return self
+     * @return self Client; unconfigured when no credentials are set up.
      */
     public static function for_row(\stdClass $row): self {
-        $config = claim_config::for_row($row);
-        return new self($config->apiurl ?? null, $config->apikey ?? null);
+        $candidates = claim_config::candidates($row);
+        while (count($candidates) > 1) {
+            $categoryid = array_key_first($candidates);
+            $client = new self($candidates[$categoryid]->apiurl, $candidates[$categoryid]->apikey);
+            if (isset($client->get_status_batch([$row->credentialkey])[$row->credentialkey])) {
+                claimable::remember_key($row, $categoryid);
+                return $client;
+            }
+            if ($client->get_last_unanswered_ids() && !$client->last_error_was_auth()) {
+                // No answer says nothing about whose it is. These are the likeliest.
+                return $client;
+            }
+            unset($candidates[$categoryid]);
+        }
+        $config = array_values($candidates)[0] ?? null;
+        return new self($config->apiurl ?? '', $config->apikey ?? '');
     }
 
     /**

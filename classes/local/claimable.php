@@ -336,11 +336,15 @@ class claimable {
             return false;
         }
         $now = time();
+        $keycategoryid = $issuanceid === null
+            ? false
+            : $DB->get_field('local_credentium_issuances', 'keycategoryid', ['id' => $issuanceid]);
         $record = (object) [
             'userid' => $userid,
             'credentialkey' => $credentialkey,
             'issuanceid' => $issuanceid,
             'courseid' => $courseid,
+            'keycategoryid' => $keycategoryid === false ? null : $keycategoryid,
             'remotestatus' => self::STATUS_PROCESSING,
             'approvalstate' => $approval->state ?? null,
             'approvalexpires' => $approval->expires ?? null,
@@ -369,6 +373,22 @@ class claimable {
         }
         self::purge_cache($userid);
         return true;
+    }
+
+    /**
+     * Remember which credentials Credentium recognised a request with.
+     *
+     * @param \stdClass $row Tracking row; brought up to date for the caller.
+     * @param int $categoryid Category whose credentials they are, 0 for the global ones.
+     * @return void
+     */
+    public static function remember_key(\stdClass $row, int $categoryid): void {
+        global $DB;
+        if (isset($row->keycategoryid) && (int) $row->keycategoryid === $categoryid) {
+            return;
+        }
+        $DB->set_field(self::TABLE, 'keycategoryid', $categoryid, ['id' => $row->id]);
+        $row->keycategoryid = $categoryid;
     }
 
     /**

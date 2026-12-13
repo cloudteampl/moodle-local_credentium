@@ -84,11 +84,16 @@ class local_credentium_category_settings_form extends moodleform {
             '</div>'
         );
 
-        // Step 1: Enable/Disable Credentium for this category.
-        $mform->addElement('checkbox', 'enabled', get_string('category_enable_credentium', 'local_credentium'));
-        $mform->addHelpButton('enabled', 'category_enable_credentium', 'local_credentium');
+        // Step 1: whether the category has settings of its own.
+        $mform->addElement('select', 'state', get_string('categorystate', 'local_credentium'), [
+            settings::CATEGORY_INHERITS => get_string('categorystate_inherit', 'local_credentium'),
+            settings::CATEGORY_ON => get_string('categorystate_on', 'local_credentium'),
+            settings::CATEGORY_OFF => get_string('categorystate_off', 'local_credentium'),
+        ]);
+        $mform->setDefault('state', settings::CATEGORY_INHERITS);
+        $mform->addHelpButton('state', 'categorystate', 'local_credentium');
 
-        // Step 2: Choose credential source (only visible when enabled).
+        // Step 2: Choose credential source (only visible when it has).
         $globalapiurl = get_config('local_credentium', 'apiurl');
         $globalapikey = get_config('local_credentium', 'apikey');
         $globalconfigured = !empty($globalapiurl) && !empty($globalapikey);
@@ -118,7 +123,7 @@ class local_credentium_category_settings_form extends moodleform {
         );
         $mform->addHelpButton('credentialsource_group', 'credentialsource', 'local_credentium');
         $mform->setDefault('credentialsource', 'global');
-        $mform->hideIf('credentialsource_group', 'enabled', 'notchecked');
+        $mform->hideIf('credentialsource_group', 'state', 'neq', settings::CATEGORY_ON);
 
         // Show global credentials status (when global is selected).
         if ($globalconfigured) {
@@ -142,14 +147,15 @@ class local_credentium_category_settings_form extends moodleform {
                 '</div>'
             );
         }
-        $mform->hideIf('globalcredentials_info', 'enabled', 'notchecked');
+        $mform->hideIf('globalcredentials_info', 'state', 'neq', settings::CATEGORY_ON);
         $mform->hideIf('globalcredentials_info', 'credentialsource', 'eq', 'custom');
 
         // Custom API credentials (when custom is selected).
         $mform->addElement('text', 'apiurl', get_string('apiurl', 'local_credentium'), ['size' => 60]);
-        $mform->setType('apiurl', PARAM_URL);
+        // Raw, so that a mistyped address is an error and not taken for an empty one.
+        $mform->setType('apiurl', PARAM_RAW_TRIMMED);
         $mform->addHelpButton('apiurl', 'apiurl', 'local_credentium');
-        $mform->hideIf('apiurl', 'enabled', 'notchecked');
+        $mform->hideIf('apiurl', 'state', 'neq', settings::CATEGORY_ON);
         $mform->hideIf('apiurl', 'credentialsource', 'eq', 'global');
 
         // Write-only: the stored key is never sent back into the form HTML —
@@ -157,7 +163,7 @@ class local_credentium_category_settings_form extends moodleform {
         $mform->addElement('passwordunmask', 'apikey', get_string('apikey', 'local_credentium'), ['size' => 60]);
         $mform->setType('apikey', PARAM_TEXT);
         $mform->addHelpButton('apikey', 'apikey', 'local_credentium');
-        $mform->hideIf('apikey', 'enabled', 'notchecked');
+        $mform->hideIf('apikey', 'state', 'neq', settings::CATEGORY_ON);
         $mform->hideIf('apikey', 'credentialsource', 'eq', 'global');
         $existingconfig = local_credentium_get_category_config($categoryid);
         if (!empty($existingconfig->apikey)) {
@@ -167,19 +173,19 @@ class local_credentium_category_settings_form extends moodleform {
                 '',
                 html_writer::div(get_string('apikey_keep', 'local_credentium'), 'form-text text-muted')
             );
-            $mform->hideIf('apikeykeep', 'enabled', 'notchecked');
+            $mform->hideIf('apikeykeep', 'state', 'neq', settings::CATEGORY_ON);
             $mform->hideIf('apikeykeep', 'credentialsource', 'eq', 'global');
         }
 
         // Operational controls.
         $mform->addElement('checkbox', 'paused', get_string('paused', 'local_credentium'));
         $mform->addHelpButton('paused', 'paused', 'local_credentium');
-        $mform->hideIf('paused', 'enabled', 'notchecked');
+        $mform->hideIf('paused', 'state', 'neq', settings::CATEGORY_ON);
 
         $mform->addElement('text', 'ratelimit', get_string('ratelimit', 'local_credentium'), ['size' => 10]);
         $mform->setType('ratelimit', PARAM_RAW_TRIMMED);
         $mform->addHelpButton('ratelimit', 'ratelimit', 'local_credentium');
-        $mform->hideIf('ratelimit', 'enabled', 'notchecked');
+        $mform->hideIf('ratelimit', 'state', 'neq', settings::CATEGORY_ON);
 
         // Test connection button (only for custom credentials that are saved).
         $savedconfig = local_credentium_get_category_config($categoryid);
@@ -207,7 +213,7 @@ class local_credentium_category_settings_form extends moodleform {
                 ['onclick' => $onclick]
             );
         }
-        $mform->hideIf('testconnection', 'enabled', 'notchecked');
+        $mform->hideIf('testconnection', 'state', 'neq', settings::CATEGORY_ON);
         $mform->hideIf('testconnection', 'credentialsource', 'eq', 'global');
 
         // Action buttons.
@@ -224,13 +230,13 @@ class local_credentium_category_settings_form extends moodleform {
     public function validation($data, $files) {
         $errors = parent::validation($data, $files);
 
-        if (!empty($data['enabled'])) {
+        if (($data['state'] ?? '') === settings::CATEGORY_ON) {
             // Only validate custom credentials if custom source is selected.
             if (!empty($data['credentialsource']) && $data['credentialsource'] === 'custom') {
                 // Validate API URL.
                 if (empty($data['apiurl'])) {
                     $errors['apiurl'] = get_string('required');
-                } else if (!filter_var($data['apiurl'], FILTER_VALIDATE_URL)) {
+                } else if (!settings::is_valid_url($data['apiurl'])) {
                     $errors['apiurl'] = get_string('error:invalidapiurl', 'local_credentium');
                 }
 
@@ -241,7 +247,10 @@ class local_credentium_category_settings_form extends moodleform {
                     $saved = local_credentium_get_category_config($this->_customdata['categoryid']);
                     if (empty($saved->apikey)) {
                         $errors['apikey'] = get_string('required');
-                    } else if (settings::key_needed_again((string) $saved->apiurl, (string) $data['apiurl'])) {
+                    } else if (
+                        empty($errors['apiurl'])
+                            && settings::key_needed_again((string) $saved->apiurl, (string) $data['apiurl'])
+                    ) {
                         $errors['apikey'] = get_string('error:keyneededagain', 'local_credentium');
                     }
                 }
@@ -277,6 +286,8 @@ if ($config) {
     } else {
         $config->credentialsource = 'global';
     }
+
+    $config->state = settings::category_state($config);
 
     // The API key is deliberately NOT loaded into the form: the field is
     // write-only, so the decrypted secret never round-trips through page HTML.

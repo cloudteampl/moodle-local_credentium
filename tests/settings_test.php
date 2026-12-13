@@ -43,7 +43,7 @@ final class settings_test extends \advanced_testcase {
     public function test_switching_a_category_off_keeps_the_rest_of_its_settings(): void {
         $category = $this->getDataGenerator()->create_category();
         settings::save_category($category->id, (object) [
-            'enabled' => 1,
+            'state' => settings::CATEGORY_ON,
             'credentialsource' => 'custom',
             'apiurl' => ' https://tenant.example.com/api ',
             'apikey' => 'tenant.key',
@@ -52,7 +52,7 @@ final class settings_test extends \advanced_testcase {
         ]);
 
         // The form does not send the fields that it hides.
-        settings::save_category($category->id, (object) []);
+        settings::save_category($category->id, (object) ['state' => settings::CATEGORY_OFF]);
 
         $config = local_credentium_get_category_config($category->id);
         $this->assertEquals(
@@ -62,7 +62,7 @@ final class settings_test extends \advanced_testcase {
 
         // On again without typing the key, then with the global credentials.
         settings::save_category($category->id, (object) [
-            'enabled' => 1,
+            'state' => settings::CATEGORY_ON,
             'credentialsource' => 'custom',
             'apiurl' => 'https://tenant.example.com/v2/api',
             'apikey' => '',
@@ -71,10 +71,99 @@ final class settings_test extends \advanced_testcase {
         $this->assertSame('tenant.key', $config->apikey);
         $this->assertEquals([1, 0, null], [$config->enabled, $config->paused, $config->ratelimit]);
 
-        settings::save_category($category->id, (object) ['enabled' => 1, 'credentialsource' => 'global']);
+        settings::save_category($category->id, (object) ['state' => settings::CATEGORY_ON, 'credentialsource' => 'global']);
         $config = local_credentium_get_category_config($category->id);
         $this->assertNull($config->apiurl);
         $this->assertNull($config->apikey);
+    }
+
+    public function test_a_subcategory_can_follow_its_parent_again(): void {
+        set_config('enabled', 1, 'local_credentium');
+        set_config('categorymode', 1, 'local_credentium');
+        $parent = $this->getDataGenerator()->create_category();
+        $child = $this->getDataGenerator()->create_category(['parent' => $parent->id]);
+        $course = $this->getDataGenerator()->create_course(['category' => $child->id]);
+        $custom = ['state' => settings::CATEGORY_ON, 'credentialsource' => 'custom'];
+        settings::save_category($parent->id, (object) ($custom + ['apiurl' => 'https://parent.example/api', 'apikey' => 'P']));
+        settings::save_category($child->id, (object) ($custom + ['apiurl' => 'https://child.example/api', 'apikey' => 'C']));
+        $key = static fn() => local_credentium_resolve_category_config($course->id)->apikey;
+        $this->assertSame('C', $key());
+
+        settings::save_category($child->id, (object) ['state' => settings::CATEGORY_INHERITS]);
+
+        $this->assertSame('P', $key());
+        $config = local_credentium_get_category_config($child->id);
+        $this->assertSame(settings::CATEGORY_INHERITS, settings::category_state($config));
+        // Credentials requested with its own key can still be claimed.
+        $this->assertSame('C', $config->apikey);
+
+        settings::save_category($child->id, (object) ['state' => settings::CATEGORY_OFF]);
+        $this->assertEmpty(local_credentium_resolve_category_config($course->id)->enabled);
+        $this->assertSame(settings::CATEGORY_OFF, settings::category_state(local_credentium_get_category_config($child->id)));
+        $this->assertSame(settings::CATEGORY_INHERITS, settings::category_state(false));
+    }
+
+    /**
+     * The global settings are for those with their capability, with or without moodle/site:config.
+     *
+     * Moodle 4.5 puts local plugins into the administration tree for site administrators only.
+     *
+     * @param bool $granted Whether the user has the capability.
+     * @dataProvider manage_provider
+     */
+    public function test_the_global_settings_are_for_those_who_may_manage_them(bool $granted): void {
+        global $CFG;
+        require_once($CFG->libdir . '/adminlib.php');
+        $user = $this->getDataGenerator()->create_user();
+        $roleid = $this->getDataGenerator()->create_role();
+        assign_capability('moodle/site:configview', CAP_ALLOW, $roleid, \context_system::instance());
+        if ($granted) {
+            assign_capability('local/credentium:manage', CAP_ALLOW, $roleid, \context_system::instance());
+        }
+        role_assign($roleid, $user->id, \context_system::instance());
+        $this->setUser($user);
+
+        $page = admin_get_root(true, false)->locate('local_credentium');
+
+        $this->assertDebuggingNotCalled();
+        $this->assertNotNull($page);
+        $this->assertSame($granted, $page->check_access());
+    }
+
+    /**
+     * With and without the capability.
+     *
+     * @return array
+     */
+    public static function manage_provider(): array {
+        return ['granted' => [true], 'not granted' => [false]];
+    }
+
+    /**
+     * A mistyped address is an error. Moodle's own cleaning would make it an empty one.
+     *
+     * @param string $url Address.
+     * @param bool $valid Whether it can be used.
+     * @dataProvider address_provider
+     */
+    public function test_a_mistyped_address_is_noticed(string $url, bool $valid): void {
+        $this->assertSame($valid, settings::is_valid_url($url));
+    }
+
+    /**
+     * Addresses as somebody might type them.
+     *
+     * @return array
+     */
+    public static function address_provider(): array {
+        return [
+            'as documented' => ['https://api.example.com/api', true],
+            'with a port' => ['http://localhost:8080/api', true],
+            'space inside' => ['https://api.example .com/api', false],
+            'no scheme' => ['api.example.com/api', false],
+            'other scheme' => ['ftp://api.example.com/api', false],
+            'nothing' => ['', false],
+        ];
     }
 
     /**
@@ -154,7 +243,7 @@ final class settings_test extends \advanced_testcase {
         settings::save_global((object) ['enabled' => 1, 'apiurl' => 'https://two.example/api', 'apikey' => '']);
         $this->assertSame('', local_credentium_get_global_apikey());
 
-        $custom = ['enabled' => 1, 'credentialsource' => 'custom'];
+        $custom = ['state' => settings::CATEGORY_ON, 'credentialsource' => 'custom'];
         settings::save_category(5, (object) ($custom + ['apiurl' => 'https://one.example/api', 'apikey' => 'CATEGORY']));
         settings::save_category(5, (object) ($custom + ['apiurl' => 'https://one.example/api/v2', 'apikey' => '']));
         $this->assertSame('CATEGORY', local_credentium_get_category_config(5)->apikey);
