@@ -113,10 +113,11 @@ class claim_config {
      */
     public static function candidates(\stdClass $row): array {
         global $DB;
-        if (isset($row->keycategoryid)) {
-            $recorded = self::of_category((int) $row->keycategoryid);
-            if ($recorded !== null) {
-                return [(int) $row->keycategoryid => $recorded];
+        $recorded = (int) ($row->keycategoryid ?? 0);
+        if (isset($row->keycategoryid) && $recorded >= 0) {
+            $credentials = self::of_category($recorded);
+            if ($credentials !== null) {
+                return [$recorded => $credentials];
             }
         }
 
@@ -126,6 +127,10 @@ class claim_config {
             $issuedin = empty($row->issuanceid)
                 ? false
                 : $DB->get_field('local_credentium_issuances', 'categoryid', ['id' => $row->issuanceid]);
+            if ($issuedin === false && $recorded < 0) {
+                // Noted by the cleanup when it deleted the issuance.
+                $issuedin = -$recorded;
+            }
             if ($issuedin !== false) {
                 $categoryids[] = self::of_category((int) $issuedin) === null ? 0 : (int) $issuedin;
             }

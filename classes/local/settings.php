@@ -109,12 +109,10 @@ class settings {
                 } else if (!$saved || self::key_needed_again((string) $saved->apiurl, $config->apiurl)) {
                     $config->apikey = null;
                 }
-            } else if (!self::is_key_needed($categoryid)) {
-                $config->apiurl = null;
-                $config->apikey = null;
             }
         }
         local_credentium_save_category_config($config);
+        self::forget_unused_key($categoryid);
         // They may be those of another organisation now.
         $DB->delete_records('local_credentium_templates_cache', ['categoryid' => $categoryid]);
     }
@@ -150,6 +148,23 @@ class settings {
     }
 
     /**
+     * Delete the own API key of a category that uses the global credentials by now.
+     *
+     * Kept for as long as it is needed.
+     *
+     * @param int $categoryid Category.
+     * @return void
+     */
+    public static function forget_unused_key(int $categoryid): void {
+        global $DB;
+        if (!self::is_key_needed($categoryid)) {
+            $former = ['categoryid' => $categoryid, 'useglobal' => 1];
+            $DB->set_field('local_credentium_category_config', 'apikey', null, $former);
+            $DB->set_field('local_credentium_category_config', 'apiurl', null, $former);
+        }
+    }
+
+    /**
      * Whether learners have credentials that were requested with a category's own key.
      *
      * Those can be claimed, and opened in the wallet, only with the same key.
@@ -160,7 +175,8 @@ class settings {
     private static function is_key_needed(int $categoryid): bool {
         global $DB;
         return $DB->record_exists(claimable::TABLE, ['keycategoryid' => $categoryid])
-            || $DB->record_exists('local_credentium_issuances', ['categoryid' => $categoryid])
+            || $DB->record_exists(claimable::TABLE, ['keycategoryid' => -$categoryid])
+            || $DB->record_exists('local_credentium_issuances', ['categoryid' => $categoryid, 'keycategoryid' => null])
             || $DB->record_exists('local_credentium_issuances', ['keycategoryid' => $categoryid]);
     }
 

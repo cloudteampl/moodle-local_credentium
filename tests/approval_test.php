@@ -323,7 +323,8 @@ final class approval_test extends \advanced_testcase {
         ob_end_clean();
 
         $this->assertSame(0, $DB->count_records('local_credentium_issuances'));
-        $this->assertEquals(7, $this->row('rq-1')->keycategoryid);
+        // Negative: not certain, the category may have used the global credentials then.
+        $this->assertEquals(-7, $this->row('rq-1')->keycategoryid);
         $this->assertNull($this->row('rq-2')->keycategoryid);
         $this->assertSame('0', (string) $this->row('rq-3')->keycategoryid);
     }

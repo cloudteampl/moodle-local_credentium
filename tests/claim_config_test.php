@@ -190,6 +190,11 @@ final class claim_config_test extends \advanced_testcase {
         $this->assertSame([(int) $category->id], $asked((int) $category->id));
         $this->assertSame([(int) $category->id, 0], $asked(null));
 
+        // Presumed by the cleanup: the first to ask, but not the only one.
+        $other = $this->getDataGenerator()->create_category();
+        local_credentium_save_category_config((object) (['categoryid' => $other->id, 'apikey' => 'other.key'] + $own));
+        $this->assertSame([(int) $other->id, (int) $category->id, 0], $asked(-$other->id));
+
         // Gone since: then the others are all there is left to try.
         local_credentium_save_category_config((object) (['apiurl' => null, 'apikey' => null] + $own));
         claim_config::reset_cache();

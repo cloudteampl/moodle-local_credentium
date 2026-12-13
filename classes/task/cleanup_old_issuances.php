@@ -65,6 +65,16 @@ class cleanup_old_issuances extends \core\task\scheduled_task {
         foreach ($orphans as $categoryid) {
             settings::forget_category((int) $categoryid);
         }
+
+        // Likewise of categories that use the global credentials by now.
+        $former = $DB->get_fieldset_select(
+            'local_credentium_category_config',
+            'categoryid',
+            'useglobal = 1 AND apikey IS NOT NULL'
+        );
+        foreach ($former as $categoryid) {
+            settings::forget_unused_key((int) $categoryid);
+        }
     }
 
     /**
@@ -98,12 +108,8 @@ class cleanup_old_issuances extends \core\task\scheduled_task {
                         WHERE issuanceid IS NOT NULL AND $opensql)";
         $params = $openparams + ['cutoff' => $cutofftime, 'waiting' => approval::ISSUANCE_AWAITING];
 
-        // Count records to be deleted (for logging).
-        $count = $DB->count_records_select(
-            'local_credentium_issuances',
-            $select,
-            $params
-        );
+        $ids = $DB->get_fieldset_select('local_credentium_issuances', 'id', $select, $params);
+        $count = count($ids);
 
         if ($count == 0) {
             mtrace('No old records found to delete.');
@@ -113,10 +119,11 @@ class cleanup_old_issuances extends \core\task\scheduled_task {
         mtrace("Found {$count} issuance record(s) to delete.");
 
         // Who claimed a credential before version 3.3 can open it only with the key that it was
-        // requested with, and its issuance is all that tells which one that is.
+        // requested with, and its issuance is all that hints at which one that is. Only hints:
+        // the category may have used the global credentials. Hence the negative number.
         $DB->execute(
             'UPDATE {local_credentium_claims}
-                SET keycategoryid = (SELECT COALESCE(i.keycategoryid, i.categoryid)
+                SET keycategoryid = (SELECT COALESCE(i.keycategoryid, -i.categoryid)
                                        FROM {local_credentium_issuances} i
                                       WHERE i.id = {local_credentium_claims}.issuanceid)
               WHERE keycategoryid IS NULL
@@ -124,18 +131,11 @@ class cleanup_old_issuances extends \core\task\scheduled_task {
             ['cutoff' => $cutofftime]
         );
 
-        // Delete old records.
-        $deleted = $DB->delete_records_select(
-            'local_credentium_issuances',
-            $select,
-            $params
-        );
-
-        if ($deleted) {
-            mtrace("Successfully deleted {$count} old issuance record(s).");
-        } else {
-            mtrace('Warning: Deletion may have failed. Please check database logs.');
+        // By id: MariaDB takes minutes for the condition above when it is to delete by it.
+        foreach (array_chunk($ids, 1000) as $chunk) {
+            $DB->delete_records_list('local_credentium_issuances', 'id', $chunk);
         }
+        mtrace("Successfully deleted {$count} old issuance record(s).");
 
         mtrace('Cleanup task completed.');
     }

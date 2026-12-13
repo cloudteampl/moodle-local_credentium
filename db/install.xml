@@ -87,7 +87,7 @@
         <FIELD NAME="credentialkey" TYPE="char" LENGTH="255" NOTNULL="true" SEQUENCE="false" COMMENT="Credentium issueRequestId used for status and claim-link calls."/>
         <FIELD NAME="issuanceid" TYPE="int" LENGTH="10" NOTNULL="false" SEQUENCE="false" COMMENT="Source local_credentium_issuances.id for traceability (nullable)."/>
         <FIELD NAME="courseid" TYPE="int" LENGTH="10" NOTNULL="false" SEQUENCE="false" COMMENT="Course the credential was issued for (nullable)."/>
-        <FIELD NAME="keycategoryid" TYPE="int" LENGTH="10" NOTNULL="false" SEQUENCE="false" COMMENT="Category whose API credentials recognise the request, 0 for the global ones; null until that is known."/>
+        <FIELD NAME="keycategoryid" TYPE="int" LENGTH="10" NOTNULL="false" SEQUENCE="false" COMMENT="Category whose API credentials recognise the request, 0 for the global ones; negative when only presumed, null when not known."/>
         <FIELD NAME="credentialid" TYPE="char" LENGTH="255" NOTNULL="false" SEQUENCE="false" COMMENT="Credentium credentialId, reported once issuance produces a credential. Distinct from credentialkey (the issueRequestId); kept so a support query can be correlated with Credentium's own records."/>
         <FIELD NAME="remotestatus" TYPE="char" LENGTH="20" NOTNULL="true" DEFAULT="processing" SEQUENCE="false" COMMENT="Last known Credentium status: processing, issued, claimed, failed, unknown."/>
         <FIELD NAME="approvalstate" TYPE="char" LENGTH="20" NOTNULL="false" SEQUENCE="false" COMMENT="Second-person approval in Credentium: pending, approved, rejected, expired, closed (expired for good); null when none was needed."/>

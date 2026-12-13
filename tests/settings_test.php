@@ -38,6 +38,7 @@ final class settings_test extends \advanced_testcase {
     public function setUp(): void {
         global $CFG;
         parent::setUp();
+        claim_config::reset_cache();
         $this->resetAfterTest(true);
         require_once($CFG->dirroot . '/local/credentium/lib.php');
     }
@@ -116,6 +117,22 @@ final class settings_test extends \advanced_testcase {
         // Back to its own credentials, without typing the key.
         settings::save_category($category->id, (object) (['apikey' => ''] + $own));
         $this->assertSame('O', local_credentium_resolve_category_config($course->id)->apikey);
+
+        // The cleanup forgets the key once nobody needs it, but not one that is in use.
+        $cleanup = static function (): void {
+            ob_start();
+            (new \local_credentium\task\cleanup_old_issuances())->execute();
+            ob_end_clean();
+        };
+        settings::save_category($category->id, (object) ['state' => settings::CATEGORY_ON, 'credentialsource' => 'global']);
+        $cleanup();
+        $this->assertSame('O', local_credentium_get_category_config($category->id)->apikey);
+        $DB->delete_records(claimable::TABLE);
+        $cleanup();
+        $this->assertNull(local_credentium_get_category_config($category->id)->apikey);
+        settings::save_category($category->id, (object) $own);
+        $cleanup();
+        $this->assertSame('O', local_credentium_get_category_config($category->id)->apikey);
     }
 
     public function test_a_subcategory_can_follow_its_parent_again(): void {

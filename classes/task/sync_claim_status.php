@@ -253,6 +253,7 @@ class sync_claim_status extends \core\task\scheduled_task {
         $notifyfailedtotal = 0;
         $error = null;
         $errorkind = null;
+        $refusal = null;
 
         // Once the service, the rate limit, or the route to it has demonstrably failed,
         // retrying each remaining group repeats a wait we already know the outcome of.
@@ -339,13 +340,21 @@ class sync_claim_status extends \core\task\scheduled_task {
             // Stamp the ones the API stayed silent about so the poll queue keeps moving.
             claimable::mark_checked($unreported);
 
-            // Not when each of its credentials is yet to be asked about with another key.
-            if ($error === null && $polled > $settledbefore) {
+            if ($polled === $settledbefore) {
+                // Each of these credentials is yet to be asked about with another key. That this
+                // one was refused matters only if none of those knows them either.
+                $refusal ??= $client->get_last_error();
+            } else if ($error === null) {
                 // The kind must travel with the message it describes, or a later group's
                 // success would leave the report advising on the wrong kind of failure.
                 $error = $client->get_last_error();
                 $errorkind = $client->get_last_failure_kind();
             }
+        }
+
+        if ($error === null && $refusal !== null && $unmatched > 0) {
+            $error = $refusal;
+            $errorkind = claim_client::FAIL_AUTH;
         }
 
         mtrace('Polled ' . $polled . ' credential(s); updated ' . $updated . '.');

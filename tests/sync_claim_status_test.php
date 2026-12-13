@@ -607,10 +607,46 @@ final class sync_claim_status_test extends \advanced_testcase {
         // That another key was refused is of no concern once the right one was found.
         $this->assertSame('', get_config('local_credentium', 'claimlastrunerror'));
 
+        // Only presumed: the others are still asked when it does not know the credential.
+        $DB->set_field(claimable::TABLE, 'keycategoryid', -$ids['a'], ['id' => $row->id]);
+        $DB->delete_records('local_credentium_issuances');
+        $calls->exchangeArray([]);
+        $this->run_task($this->make_task_for_issuer($issuer, $refused, $calls));
+        $this->assertSame($asked, (array) $calls);
+        $this->assertEquals($ids[$issuer], $DB->get_field(claimable::TABLE, 'keycategoryid', ['id' => $row->id]));
+
         // From then on only the right one is asked.
         $calls->exchangeArray([]);
         $this->run_task($this->make_task_for_issuer($issuer, $refused, $calls));
         $this->assertSame([$issuer], (array) $calls);
+    }
+
+    public function test_a_refused_key_is_reported_when_no_other_knows_the_credential(): void {
+        global $DB;
+        foreach (['enabled', 'claimenabled', 'categorymode'] as $name) {
+            set_config($name, 1, 'local_credentium');
+        }
+        set_config('apiurl', 'https://api.example.com/api', 'local_credentium');
+        local_credentium_set_global_apikey('global');
+        $category = $this->getDataGenerator()->create_category();
+        $course = $this->getDataGenerator()->create_course(['category' => $category->id]);
+        local_credentium_save_category_config((object) [
+            'categoryid' => $category->id,
+            'enabled' => 1,
+            'apiurl' => 'https://api.example.com/api',
+            'apikey' => 'refused',
+        ]);
+        claimable::record_candidate(2, 'rq-1', null, (int) $course->id);
+        $task = $this->make_task_for_issuer('nobody', 200, new \ArrayObject());
+        $build = $task->build;
+        $refusing = $this->make_task_for_issuer('nobody', 401, new \ArrayObject())->build;
+        $task->build = static fn($config) => $config->apikey === 'refused' ? $refusing($config) : $build($config);
+
+        $this->run_task($task);
+
+        $this->assertEquals(1, get_config('local_credentium', 'claimlastrununmatched'));
+        $this->assertStringContainsString('401', get_config('local_credentium', 'claimlastrunerror'));
+        $this->assertSame(apiclient::FAIL_AUTH, get_config('local_credentium', 'claimlastrunerrorkind'));
     }
 
     /**
