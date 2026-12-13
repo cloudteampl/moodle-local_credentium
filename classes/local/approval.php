@@ -134,13 +134,17 @@ class approval {
         if ($issuance->status !== self::ISSUANCE_EXPIRED) {
             return null;
         }
-        // The row disappears only once it was settled, see claimable::forget_refused().
-        $deadline = $DB->get_field(claimable::TABLE, 'approvalexpires', [
-            'userid' => $issuance->userid,
-            'credentialkey' => $issuance->credentialid,
-            'approvalstate' => self::EXPIRED,
-        ]);
-        return $deadline === false ? null : (int) $deadline + self::RESTORE_WINDOW;
+        $row = $DB->get_record(
+            claimable::TABLE,
+            ['userid' => $issuance->userid, 'credentialkey' => $issuance->credentialid],
+            'id, approvalstate, approvalexpires'
+        );
+        // The row disappears only once it was settled, see claimable::forget_refused(). Any
+        // state but "closed" counts as open: apply() may have been stopped half-way.
+        if (!$row || $row->approvalstate === self::CLOSED) {
+            return null;
+        }
+        return (int) $row->approvalexpires + self::RESTORE_WINDOW;
     }
 
     /**
@@ -236,6 +240,13 @@ class approval {
                 return false;
             }
 
+            if (self::is_stored($current, $approval)) {
+                // Another process stored the same answer first. Writing it again could put
+                // back a status that the credential has left by now.
+                self::copy_state($current, $row);
+                return true;
+            }
+
             // The issuance first: if this stops half-way, the next check sees the
             // tracking row unchanged and does the rest.
             self::update_issuance($current, $approval->state);
@@ -263,10 +274,21 @@ class approval {
         }
 
         claimable::purge_cache((int) $current->userid);
+        self::copy_state($current, $row);
+        return true;
+    }
+
+    /**
+     * Bring the caller's tracking row up to date.
+     *
+     * @param \stdClass $current Tracking row as stored.
+     * @param \stdClass $row The caller's copy.
+     * @return void
+     */
+    private static function copy_state(\stdClass $current, \stdClass $row): void {
         foreach (['remotestatus', 'approvalstate', 'approvalexpires'] as $field) {
             $row->$field = $current->$field;
         }
-        return true;
     }
 
     /**

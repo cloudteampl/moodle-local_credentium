@@ -134,6 +134,16 @@ final class approval_test extends \advanced_testcase {
         $this->assertSame(approval::ISSUANCE_EXPIRED, claimable::display_status(reset($rows)));
     }
 
+    public function test_a_half_stored_expiry_does_not_look_settled(): void {
+        global $DB;
+        // The process stopped after it had updated the issuance, before the tracking row.
+        $issuance = $this->issuance(approval::ISSUANCE_EXPIRED, 'rq-1', time() - 60);
+        $DB->set_field(claimable::TABLE, 'approvalstate', approval::PENDING, ['credentialkey' => 'rq-1']);
+
+        $this->assertFalse(approval::may_resend($issuance));
+        $this->assertTrue(approval::blocks_new_request($issuance));
+    }
+
     public function test_a_credential_issued_while_nobody_asked_is_found(): void {
         $issuance = $this->issuance(approval::ISSUANCE_EXPIRED, 'rq-1', time() - 40 * DAYSECS);
 
