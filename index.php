@@ -120,9 +120,7 @@ if ($action === 'retry' && $id) {
     $issuance->timemodified = time();
     $DB->update_record('local_credentium_issuances', $issuance);
 
-    $task = new \local_credentium\task\issue_credential();
-    $task->set_custom_data(['issuanceid' => $issuance->id]);
-    \core\task\manager::queue_adhoc_task($task);
+    \local_credentium\task\issue_credential::queue((int) $issuance->id);
 
     redirect(
         new moodle_url('/local/credentium/index.php'),

@@ -128,18 +128,8 @@ class observer {
 
             $issuance->id = $DB->insert_record('local_credentium_issuances', $issuance);
 
-            // Queue task with consistent identity for reschedule matching.
-            // Use fully-qualified class name for correct task identity.
-            $task = new \local_credentium\task\issue_credential();
-            $task->set_custom_data([
-                'issuanceid' => $issuance->id,
-                'categoryid' => $issuance->categoryid,
-            ]);
-            $task->set_userid(0);  // Consistent: always run as admin/system.
-            $task->set_component('local_credentium');  // Explicit component.
-            $task->set_next_run_time(time() + 15);  // Always 15s delay for grade aggregation.
-
-            \core\task\manager::queue_adhoc_task($task);
+            // Always 15s delay for grade aggregation.
+            \local_credentium\task\issue_credential::insert_task((int) $issuance->id, 15);
 
             local_credentium_log('Queued credential issuance task', [
                 'issuanceid' => $issuance->id,

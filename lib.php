@@ -269,8 +269,11 @@ function local_credentium_save_category_config($config) {
 /**
  * Resolve category configuration for a course by walking up the category tree.
  *
+ * Callers that issue credentials must check `enabled`: a category can be switched off. Its
+ * credentials are returned all the same, because learners can still claim what they have.
+ *
  * @param int $courseid The course ID
- * @return stdClass|null Category configuration or null if none found
+ * @return stdClass Configuration of the nearest configured category, or the global one
  */
 function local_credentium_resolve_category_config($courseid) {
     global $DB;
@@ -338,36 +341,30 @@ function local_credentium_resolve_category_config($courseid) {
     while ($category && $depth < $maxdepth) {
         $catconfig = local_credentium_get_category_config($category->id);
 
-        if ($catconfig && $catconfig->enabled) {
-            // Check if this category has custom credentials or uses global.
-            if (!empty($catconfig->apiurl) && !empty($catconfig->apikey)) {
-                // Category has custom credentials.
-                local_credentium_log('resolve_category_config - Found enabled category config with custom credentials', [
-                    'courseid' => $courseid,
-                    'categoryid' => $category->id,
-                    'depth' => $depth,
-                ]);
-                $cache[$courseid] = $catconfig;
-                return $catconfig;
-            } else {
-                // Category is enabled but uses global credentials
-                // Return global credentials with category's operational controls.
-                local_credentium_log('resolve_category_config - Found enabled category using global credentials', [
-                    'courseid' => $courseid,
-                    'categoryid' => $category->id,
-                    'depth' => $depth,
-                ]);
-                $result = (object)[
+        // The nearest configured category decides, switched on or off: one that is off must
+        // not be overruled by a parent or by the global credentials.
+        if ($catconfig) {
+            $own = !empty($catconfig->apiurl) && !empty($catconfig->apikey);
+            local_credentium_log('resolve_category_config - Found category config', [
+                'courseid' => $courseid,
+                'categoryid' => $category->id,
+                'depth' => $depth,
+                'enabled' => (int) $catconfig->enabled,
+                'own_credentials' => $own ? 'yes' : 'no',
+            ]);
+            if (!$own) {
+                // Global credentials with the category's own switch and operational controls.
+                $catconfig = (object)[
                     'categoryid' => $category->id,
                     'apiurl' => get_config('local_credentium', 'apiurl'),
                     'apikey' => local_credentium_get_global_apikey(),
                     'paused' => $catconfig->paused ?? 0,
                     'ratelimit' => $catconfig->ratelimit ?? null,
-                    'enabled' => 1,
+                    'enabled' => $catconfig->enabled,
                 ];
-                $cache[$courseid] = $result;
-                return $result;
             }
+            $cache[$courseid] = $catconfig;
+            return $catconfig;
         }
 
         // Move to parent category.
@@ -422,6 +419,14 @@ function local_credentium_resolve_course_config($courseid) {
 
     // ALWAYS get API credentials from category or global (never from course level).
     $categoryconfig = local_credentium_resolve_category_config($courseid);
+
+    if (!empty($categoryconfig->categoryid) && empty($categoryconfig->enabled)) {
+        local_credentium_log('resolve_course_config - Switched off for the category', [
+            'courseid' => $courseid,
+            'categoryid' => $categoryconfig->categoryid,
+        ]);
+        return null;
+    }
 
     // Merge: course settings (templateid, sendgrade) + category/global credentials (apiurl, apikey).
     $courseconfig->apiurl = $categoryconfig->apiurl;

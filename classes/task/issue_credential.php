@@ -40,10 +40,90 @@ class issue_credential extends \core\task\adhoc_task {
     /** @var int Seconds tolerance for freshness check. */
     private const FRESHNESS_TOLERANCE = 60;
 
+    /** @var int Seconds after which a lock left behind by a killed process expires. */
+    private const LOCK_LIFETIME = 900;
+
+    /**
+     * Issuances that have a task waiting (or running).
+     *
+     * @return int[] Issuance id => id of its task record.
+     */
+    public static function queued(): array {
+        global $DB;
+        $queued = [];
+        $tasks = $DB->get_recordset('task_adhoc', ['classname' => '\\' . self::class], 'id DESC', 'id, customdata');
+        foreach ($tasks as $task) {
+            $data = json_decode((string) $task->customdata);
+            if (!empty($data->issuanceid)) {
+                $queued[(int) $data->issuanceid] = (int) $task->id;
+            }
+        }
+        $tasks->close();
+        return $queued;
+    }
+
+    /**
+     * Have an issuance processed, by the task it already has or by a new one.
+     *
+     * Not for use from inside the task: Moodle deletes the row of a running task when it
+     * ends, and with it anything that was rescheduled into that row.
+     *
+     * @param int $issuanceid Issuance to process.
+     * @param int $delay Seconds to wait before that.
+     * @return void
+     */
+    public static function queue(int $issuanceid, int $delay = 0): void {
+        global $DB;
+        $existing = self::queued()[$issuanceid] ?? null;
+        if ($existing !== null) {
+            $DB->set_field('task_adhoc', 'nextruntime', time() + $delay, ['id' => $existing]);
+            return;
+        }
+        self::insert_task($issuanceid, $delay);
+    }
+
+    /**
+     * Put a new task for an issuance into the queue.
+     *
+     * @param int $issuanceid Issuance to process.
+     * @param int $delay Seconds to wait before that.
+     * @return void
+     */
+    public static function insert_task(int $issuanceid, int $delay): void {
+        $task = new self();
+        $task->set_component('local_credentium');
+        $task->set_custom_data(['issuanceid' => $issuanceid]);
+        $task->set_next_run_time(time() + $delay);
+        \core\task\manager::queue_adhoc_task($task);
+    }
+
     /**
      * Execute the task.
+     *
+     * Two cron runners may hold a task for the same issuance. Credentium does not recognise
+     * a repeated request, so only one of them may work on it.
      */
     public function execute() {
+        $issuanceid = (int) ($this->get_custom_data()->issuanceid ?? 0);
+        $factory = \core\lock\lock_config::get_lock_factory('local_credentium');
+        $lock = $factory->get_lock('issuance_' . $issuanceid, 0, self::LOCK_LIFETIME);
+        if (!$lock) {
+            mtrace("Issuance {$issuanceid} is already being processed.");
+            return;
+        }
+        try {
+            $this->process();
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * Process the issuance named in the task's custom data.
+     *
+     * @return void
+     */
+    private function process(): void {
         global $DB, $CFG;
 
         require_once($CFG->dirroot . '/local/credentium/lib.php');
@@ -96,7 +176,11 @@ class issue_credential extends \core\task\adhoc_task {
         $courseconfig = local_credentium_resolve_course_config($course->id);
         if (!$courseconfig) {
             mtrace("ERROR: Course config not found for course {$course->id}.");
-            $this->mark_failed($issuance, 'COURSE_CONFIG_NOT_FOUND', 'Course configuration not found');
+            $this->mark_failed(
+                $issuance,
+                'COURSE_CONFIG_NOT_FOUND',
+                'Credentium is not set up, or is switched off, for this course or its category'
+            );
             return;
         }
 
@@ -111,13 +195,7 @@ class issue_credential extends \core\task\adhoc_task {
         // Check if category is paused.
         if (!empty($courseconfig->paused)) {
             mtrace("Issuance paused for category {$courseconfig->categoryid}. Rescheduling in 1 hour.");
-            $task = new issue_credential();
-            $task->set_custom_data([
-                'issuanceid' => $issuance->id,
-                'categoryid' => $issuance->categoryid,
-            ]);
-            $task->set_next_run_time(time() + 3600);
-            \core\task\manager::queue_adhoc_task($task);
+            self::insert_task((int) $issuance->id, HOURSECS);
             return;
         }
 
@@ -125,13 +203,7 @@ class issue_credential extends \core\task\adhoc_task {
         if (!empty($courseconfig->ratelimit)) {
             if (!$this->check_rate_limit($courseconfig->categoryid, $courseconfig->ratelimit)) {
                 mtrace("Rate limit exceeded for category {$courseconfig->categoryid}. Rescheduling in 10 minutes.");
-                $task = new issue_credential();
-                $task->set_custom_data([
-                    'issuanceid' => $issuance->id,
-                    'categoryid' => $issuance->categoryid,
-                ]);
-                $task->set_next_run_time(time() + 600);
-                \core\task\manager::queue_adhoc_task($task);
+                self::insert_task((int) $issuance->id, 10 * MINSECS);
                 return;
             }
         }
@@ -324,13 +396,7 @@ class issue_credential extends \core\task\adhoc_task {
 
                 // Schedule retry with exponential backoff.
                 $delay = min(300 * pow(2, $issuance->attempts - 1), 3600); // Max 1 hour.
-                $task = new issue_credential();
-                $task->set_custom_data([
-                    'issuanceid' => $issuance->id,
-                    'categoryid' => $issuance->categoryid,
-                ]);
-                $task->set_next_run_time(time() + $delay);
-                \core\task\manager::queue_adhoc_task($task);
+                self::insert_task((int) $issuance->id, $delay);
 
                 mtrace("Scheduled retry for issuance {$issuance->id} in {$delay} seconds.");
             } else {
@@ -647,13 +713,7 @@ class issue_credential extends \core\task\adhoc_task {
     }
 
     /**
-     * Schedule retry using reschedule_or_queue to avoid duplicates.
-     *
-     * IMPORTANT: Task identity must match observer's queued task exactly:
-     * - Same customdata structure
-     * - Same userid (0 = system)
-     * - Same component
-     * - Same fully-qualified classname
+     * Schedule another attempt while the grade is not ready.
      *
      * @param \stdClass $issuance The issuance record
      * @param string $reason The reason for retry
@@ -668,19 +728,7 @@ class issue_credential extends \core\task\adhoc_task {
         $issuance->timemodified = time();
         $DB->update_record('local_credentium_issuances', $issuance);
 
-        // Create task with IDENTICAL identity to what observer queued.
-        // Use fully-qualified class name for correct task identity matching.
-        $task = new \local_credentium\task\issue_credential();
-        $task->set_custom_data([
-            'issuanceid' => $issuance->id,
-            'categoryid' => $issuance->categoryid,
-        ]);
-        $task->set_userid(0);  // Must match observer.
-        $task->set_component('local_credentium');  // Must match observer.
-        $task->set_next_run_time(time() + $delay);
-
-        // Reschedule existing or queue new (won't duplicate).
-        \core\task\manager::reschedule_or_queue_adhoc_task($task);
+        self::insert_task((int) $issuance->id, $delay);
 
         mtrace("Scheduled retry for issuance {$issuance->id} in {$delay}s (reason: {$reason}, attempts: {$issuance->attempts})");
     }

@@ -69,9 +69,7 @@ if (empty($pendingissuances)) {
         flush();
 
         // Queue an ad-hoc task for this credential.
-        $task = new \local_credentium\task\issue_credential();
-        $task->set_custom_data(['issuanceid' => $issuance->id]);
-        \core\task\manager::queue_adhoc_task($task);
+        \local_credentium\task\issue_credential::queue((int) $issuance->id);
 
         echo html_writer::tag('strong', 'QUEUED', ['class' => 'text-success']);
         $queuedcount++;

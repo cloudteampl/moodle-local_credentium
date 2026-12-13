@@ -215,6 +215,72 @@ final class issue_credential_test extends \advanced_testcase {
         $this->assertSame(['rq-2'], array_values(array_column($rows, 'credentialkey')));
     }
 
+    public function test_waiting_for_the_grade_survives_the_end_of_the_task(): void {
+        global $DB;
+        $DB->set_field('local_credentium_course_config', 'sendgrade', 1, ['courseid' => $this->course->id]);
+        $issuance = $this->issuance();
+        issue_credential::queue((int) $issuance->id);
+
+        // No grade yet. Moodle deletes the row of a finished task, so the next attempt must
+        // not be stored in it, however many times this repeats.
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            ob_start();
+            $this->runAdhocTasks(issue_credential::class);
+            ob_end_clean();
+            $this->assertSame('retrying', $this->reload($issuance)->status);
+            $this->assertSame(1, $DB->count_records('task_adhoc', ['component' => 'local_credentium']), "After $attempt");
+        }
+    }
+
+    public function test_an_issuance_never_has_two_tasks_waiting(): void {
+        global $DB;
+        $issuance = $this->issuance();
+        issue_credential::queue((int) $issuance->id, HOURSECS);
+
+        ob_start();
+        (new \local_credentium\task\process_pending_credentials())->execute();
+        (new \local_credentium\task\process_pending_credentials())->execute();
+        ob_end_clean();
+        $this->assertSame(1, $DB->count_records('task_adhoc', ['component' => 'local_credentium']));
+
+        // Asking for it now brings the waiting task forward.
+        issue_credential::queue((int) $issuance->id);
+        $tasks = $DB->get_records('task_adhoc', ['component' => 'local_credentium']);
+        $this->assertCount(1, $tasks);
+        $this->assertLessThanOrEqual(time(), reset($tasks)->nextruntime);
+    }
+
+    public function test_a_lost_task_is_replaced(): void {
+        global $DB;
+        $recent = $this->issuance('retrying');
+        $this->issuance('retrying', ['timemodified' => time() - 30 * DAYSECS]);
+        $this->issuance('failed');
+
+        ob_start();
+        (new \local_credentium\task\process_pending_credentials())->execute();
+        ob_end_clean();
+
+        // One that nobody looked at for weeks is left to an administrator.
+        $this->assertSame([(int) $recent->id], array_keys(issue_credential::queued()));
+    }
+
+    public function test_two_runners_do_not_work_on_the_same_issuance(): void {
+        global $CFG;
+        // PostgreSQL and MySQL hand the same lock to the same connection twice; this one is
+        // refused within one process too, as it would be between two.
+        $CFG->lock_factory = '\\core\\lock\\db_record_lock_factory';
+        $issuance = $this->issuance();
+        $factory = \core\lock\lock_config::get_lock_factory('local_credentium');
+        $lock = $factory->get_lock('issuance_' . $issuance->id, 0);
+
+        // No canned answer: reaching Credentium would change the issuance.
+        $output = $this->run_task($issuance);
+        $lock->release();
+
+        $this->assertStringContainsString('already being processed', $output);
+        $this->assertEquals($issuance, $this->reload($issuance));
+    }
+
     public function test_the_rate_limit_counts_requests_not_approvals(): void {
         $this->limit_category(2);
         // Submitted yesterday, approved a moment ago: not a reason to hold anything back.
