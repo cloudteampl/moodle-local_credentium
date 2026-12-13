@@ -112,6 +112,18 @@ class cleanup_old_issuances extends \core\task\scheduled_task {
 
         mtrace("Found {$count} issuance record(s) to delete.");
 
+        // Who claimed a credential before version 3.3 can open it only with the key that it was
+        // requested with, and its issuance is all that tells which one that is.
+        $DB->execute(
+            'UPDATE {local_credentium_claims}
+                SET keycategoryid = (SELECT COALESCE(i.keycategoryid, i.categoryid)
+                                       FROM {local_credentium_issuances} i
+                                      WHERE i.id = {local_credentium_claims}.issuanceid)
+              WHERE keycategoryid IS NULL
+                    AND issuanceid IN (SELECT id FROM {local_credentium_issuances} WHERE timecreated < :cutoff)',
+            ['cutoff' => $cutofftime]
+        );
+
         // Delete old records.
         $deleted = $DB->delete_records_select(
             'local_credentium_issuances',

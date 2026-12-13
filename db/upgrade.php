@@ -336,7 +336,7 @@ function xmldb_local_credentium_upgrade($oldversion) {
         upgrade_plugin_savepoint(true, 2026121300, 'local', 'credentium');
     }
 
-    if ($oldversion < 2026121302) {
+    if ($oldversion < 2026121303) {
         // Version 3.3.0: whose API credentials a request was sent with, and categories that
         // follow their parent.
         $fields = [
@@ -351,6 +351,10 @@ function xmldb_local_credentium_upgrade($oldversion) {
             [
                 'local_credentium_category_config',
                 new xmldb_field('inheritparent', XMLDB_TYPE_INTEGER, '1', null, XMLDB_NOTNULL, null, '0', 'enabled'),
+            ],
+            [
+                'local_credentium_category_config',
+                new xmldb_field('useglobal', XMLDB_TYPE_INTEGER, '1', null, XMLDB_NOTNULL, null, '0', 'inheritparent'),
             ],
         ];
         foreach ($fields as [$tablename, $field]) {
@@ -393,7 +397,7 @@ function xmldb_local_credentium_upgrade($oldversion) {
             $seen[$issuanceid] = true;
         }
 
-        upgrade_plugin_savepoint(true, 2026121302, 'local', 'credentium');
+        upgrade_plugin_savepoint(true, 2026121303, 'local', 'credentium');
     }
 
     return true;

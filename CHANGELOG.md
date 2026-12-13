@@ -78,7 +78,7 @@ Issuing:
   learner) could send the request a second time. So could a server that went down at
   that moment.
 - **Retry** works again for a credential whose background task had used up all its
-  attempts.
+  attempts, or was cut off with the server.
 - A deleted course no longer makes the task fail again and again.
 
 Claiming:
@@ -93,9 +93,13 @@ Claiming:
 Settings and reports:
 - **Switching the plugin, a category or a course off no longer erases its other
   settings**, such as the API key or the template.
+- Switching a category to the global credentials keeps its own API key as long as
+  learners need it to claim credentials that were requested with it.
 - A mistyped API address is reported. With category mode on, it used to erase the saved
   address.
 - *Refresh templates* really asks Credentium®, and no longer hides templates.
+- After the API address or key was changed, the templates of the former organisation are
+  no longer offered for up to an hour. Course settings name the credentials in use.
 - Course settings say when the templates cannot be loaded, and keep the one in use.
   API errors are no longer printed above the page.
 - A status check schedule set by hand is no longer replaced when the settings are saved.
@@ -125,7 +129,7 @@ Settings and reports:
 ### Upgrade notes
 - Adds `approvalstate`, `approvalexpires` and `keycategoryid` to
   `local_credentium_claims`, `timesubmitted` and `keycategoryid` to
-  `local_credentium_issuances`, and `inheritparent` to
+  `local_credentium_issuances`, and `inheritparent` and `useglobal` to
   `local_credentium_category_config`.
 - Credentials that Credentium® had accepted, but that an error afterwards left as
   pending, retrying or failed, become *Issued*. Surplus background tasks are removed.
@@ -139,7 +143,7 @@ Settings and reports:
   on issuing with the parent category's or the global credentials, choose *Same as the
   parent category* in the category settings.
 - **Check who has `local/credentium:manage`** (Site administration > Users > Permissions >
-  Check system permissions). It had no effect before; now its holders can change the API
+  Capability overview). It had no effect before; now its holders can change the API
   address and key. Roles created from, or reset to, the Manager archetype may have it.
 
 ## [3.2.1] - 2026-11-04

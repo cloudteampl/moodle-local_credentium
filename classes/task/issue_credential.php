@@ -68,7 +68,8 @@ class issue_credential extends \core\task\adhoc_task {
     public static function queue(int $issuanceid, int $delay = 0, int $failures = 0, int $running = 0): void {
         global $DB;
         $existing = self::find_tasks(
-            'id <> :running AND ' . $DB->sql_like('customdata', ':data'),
+            // One that has started is deleted when it ends, or belongs to a process that died.
+            'id <> :running AND timestarted IS NULL AND ' . $DB->sql_like('customdata', ':data'),
             ['running' => $running, 'data' => '%"issuanceid":%' . $issuanceid . '%']
         );
         if (isset($existing[$issuanceid])) {

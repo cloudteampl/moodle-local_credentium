@@ -25,6 +25,8 @@
 
 namespace local_credentium;
 
+use local_credentium\local\claim_config;
+use local_credentium\local\claimable;
 use local_credentium\local\settings;
 
 /**
@@ -75,6 +77,45 @@ final class settings_test extends \advanced_testcase {
         $config = local_credentium_get_category_config($category->id);
         $this->assertNull($config->apiurl);
         $this->assertNull($config->apikey);
+    }
+
+    public function test_a_category_on_the_global_credentials_keeps_a_key_that_is_needed(): void {
+        global $DB;
+        set_config('enabled', 1, 'local_credentium');
+        set_config('categorymode', 1, 'local_credentium');
+        set_config('apiurl', 'https://global.example/api', 'local_credentium');
+        local_credentium_set_global_apikey('G');
+        $category = $this->getDataGenerator()->create_category();
+        $course = $this->getDataGenerator()->create_course(['category' => $category->id]);
+        $own = [
+            'state' => settings::CATEGORY_ON,
+            'credentialsource' => 'custom',
+            'apiurl' => 'https://own.example/api',
+            'apikey' => 'O',
+        ];
+        settings::save_category($category->id, (object) $own);
+        claimable::record_candidate(2, 'rq-1', null, (int) $course->id);
+        $row = $DB->get_record(claimable::TABLE, ['credentialkey' => 'rq-1'], '*', MUST_EXIST);
+        claimable::remember_key($row, (int) $category->id);
+
+        $DB->insert_record('local_credentium_templates_cache', (object) [
+            'categoryid' => $category->id,
+            'templateid' => 'tmpl-1',
+            'name' => 'Template of the other organisation',
+            'timecached' => time(),
+        ]);
+
+        settings::save_category($category->id, (object) ['state' => settings::CATEGORY_ON, 'credentialsource' => 'global']);
+
+        $this->assertSame(0, $DB->count_records('local_credentium_templates_cache'));
+        // New credentials are requested with the global key, the old one is claimed with its own.
+        $resolved = local_credentium_resolve_category_config($course->id);
+        $this->assertSame(['G', 0], [$resolved->apikey, $resolved->keycategoryid]);
+        $this->assertSame('O', claim_config::for_row($row)->apikey);
+
+        // Back to its own credentials, without typing the key.
+        settings::save_category($category->id, (object) (['apikey' => ''] + $own));
+        $this->assertSame('O', local_credentium_resolve_category_config($course->id)->apikey);
     }
 
     public function test_a_subcategory_can_follow_its_parent_again(): void {

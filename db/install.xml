@@ -114,6 +114,7 @@
         <FIELD NAME="categoryid" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false" COMMENT="Category ID"/>
         <FIELD NAME="enabled" TYPE="int" LENGTH="1" NOTNULL="true" DEFAULT="0" SEQUENCE="false" COMMENT="Whether Credentium is enabled for this category"/>
         <FIELD NAME="inheritparent" TYPE="int" LENGTH="1" NOTNULL="true" DEFAULT="0" SEQUENCE="false" COMMENT="Whether the parent category decides instead; the settings here are kept"/>
+        <FIELD NAME="useglobal" TYPE="int" LENGTH="1" NOTNULL="true" DEFAULT="0" SEQUENCE="false" COMMENT="Whether the global credentials are used although the category has its own, which older credentials still need"/>
         <FIELD NAME="apiurl" TYPE="char" LENGTH="255" NOTNULL="false" SEQUENCE="false" COMMENT="Category-specific API URL"/>
         <FIELD NAME="apikey" TYPE="text" NOTNULL="false" SEQUENCE="false" COMMENT="Category-specific API key (encrypted)"/>
         <FIELD NAME="paused" TYPE="int" LENGTH="1" NOTNULL="true" DEFAULT="0" SEQUENCE="false" COMMENT="Pause all issuances for this category"/>

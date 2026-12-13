@@ -306,6 +306,28 @@ final class approval_test extends \advanced_testcase {
         );
     }
 
+    public function test_the_cleanup_keeps_what_tells_whose_key_is_needed(): void {
+        global $DB;
+        // Claimed before version 3.3: only the issuance says where it was requested.
+        $old = $this->issuance('issued', 'rq-1', 0);
+        $global = $this->issuance('issued', 'rq-2', 0);
+        $recorded = $this->issuance('issued', 'rq-3', 0);
+        $DB->set_field('local_credentium_issuances', 'categoryid', 7, ['id' => $old->id]);
+        $DB->set_field('local_credentium_issuances', 'categoryid', 7, ['id' => $recorded->id]);
+        $DB->set_field('local_credentium_issuances', 'keycategoryid', 0, ['id' => $recorded->id]);
+        $DB->set_field('local_credentium_issuances', 'timecreated', time() - 400 * DAYSECS);
+        $DB->set_field(claimable::TABLE, 'approvalstate', null);
+
+        ob_start();
+        (new \local_credentium\task\cleanup_old_issuances())->execute();
+        ob_end_clean();
+
+        $this->assertSame(0, $DB->count_records('local_credentium_issuances'));
+        $this->assertEquals(7, $this->row('rq-1')->keycategoryid);
+        $this->assertNull($this->row('rq-2')->keycategoryid);
+        $this->assertSame('0', (string) $this->row('rq-3')->keycategoryid);
+    }
+
     public function test_a_deleted_course_does_not_stop_the_decision(): void {
         global $DB;
         $issuance = $this->issuance(approval::ISSUANCE_AWAITING, 'rq-1', time() + DAYSECS);

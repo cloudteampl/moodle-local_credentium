@@ -47,6 +47,7 @@ class settings {
      * @return void
      */
     public static function save_global(\stdClass $data): void {
+        global $DB;
         $enabled = !empty($data->enabled);
         self::set('enabled', (int) $enabled);
         if (!$enabled) {
@@ -61,6 +62,8 @@ class settings {
             local_credentium_set_global_apikey('');
         }
         self::set('apiurl', $apiurl);
+        // Categories may use the global credentials too, and keep a list of their own.
+        $DB->delete_records('local_credentium_templates_cache');
         self::set('categorymode', (int) !empty($data->categorymode));
         self::set('externalidfield', person_external_id::normalise_field((string) ($data->externalidfield ?? '')));
         self::set('debuglog', (int) !empty($data->debuglog));
@@ -85,6 +88,7 @@ class settings {
      * @return void
      */
     public static function save_category(int $categoryid, \stdClass $data): void {
+        global $DB;
         $state = $data->state ?? self::CATEGORY_INHERITS;
         $config = (object) [
             'categoryid' => $categoryid,
@@ -94,7 +98,8 @@ class settings {
         if ($config->enabled) {
             $config->paused = (int) !empty($data->paused);
             $config->ratelimit = (int) ($data->ratelimit ?? 0) ?: null;
-            if (($data->credentialsource ?? '') === 'custom') {
+            $config->useglobal = (int) (($data->credentialsource ?? '') !== 'custom');
+            if (!$config->useglobal) {
                 $config->apiurl = trim((string) ($data->apiurl ?? ''));
                 // Write-only field: an empty submission means "keep the saved key", but only for
                 // the server it was saved for.
@@ -104,12 +109,14 @@ class settings {
                 } else if (!$saved || self::key_needed_again((string) $saved->apiurl, $config->apiurl)) {
                     $config->apikey = null;
                 }
-            } else {
+            } else if (!self::is_key_needed($categoryid)) {
                 $config->apiurl = null;
                 $config->apikey = null;
             }
         }
         local_credentium_save_category_config($config);
+        // They may be those of another organisation now.
+        $DB->delete_records('local_credentium_templates_cache', ['categoryid' => $categoryid]);
     }
 
     /**
@@ -128,22 +135,33 @@ class settings {
     /**
      * Delete the configuration, and with it the API key, of a category that is gone.
      *
-     * Kept, switched off, for as long as learners have credentials that were requested with
-     * it: those can be claimed, and opened in the wallet, only with the same key.
+     * Kept, switched off, for as long as the key is needed.
      *
      * @param int $categoryid Deleted category.
      * @return void
      */
     public static function forget_category(int $categoryid): void {
         global $DB;
-        $needed = $DB->record_exists(claimable::TABLE, ['keycategoryid' => $categoryid])
-            || $DB->record_exists('local_credentium_issuances', ['categoryid' => $categoryid])
-            || $DB->record_exists('local_credentium_issuances', ['keycategoryid' => $categoryid]);
-        if ($needed) {
+        if (self::is_key_needed($categoryid)) {
             $DB->set_field('local_credentium_category_config', 'enabled', 0, ['categoryid' => $categoryid]);
         } else {
             $DB->delete_records('local_credentium_category_config', ['categoryid' => $categoryid]);
         }
+    }
+
+    /**
+     * Whether learners have credentials that were requested with a category's own key.
+     *
+     * Those can be claimed, and opened in the wallet, only with the same key.
+     *
+     * @param int $categoryid Category.
+     * @return bool
+     */
+    private static function is_key_needed(int $categoryid): bool {
+        global $DB;
+        return $DB->record_exists(claimable::TABLE, ['keycategoryid' => $categoryid])
+            || $DB->record_exists('local_credentium_issuances', ['categoryid' => $categoryid])
+            || $DB->record_exists('local_credentium_issuances', ['keycategoryid' => $categoryid]);
     }
 
     /**

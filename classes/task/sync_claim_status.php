@@ -294,6 +294,7 @@ class sync_claim_status extends \core\task\scheduled_task {
             // which sent admins to check their API key during a Credentium outage.
             $noanswer = array_fill_keys($client->get_last_unanswered_ids(), true);
 
+            $settledbefore = $polled;
             $unreported = [];
             $notified = 0;
             $notifyfailed = 0;
@@ -338,7 +339,8 @@ class sync_claim_status extends \core\task\scheduled_task {
             // Stamp the ones the API stayed silent about so the poll queue keeps moving.
             claimable::mark_checked($unreported);
 
-            if ($error === null) {
+            // Not when each of its credentials is yet to be asked about with another key.
+            if ($error === null && $polled > $settledbefore) {
                 // The kind must travel with the message it describes, or a later group's
                 // success would leave the report advising on the wrong kind of failure.
                 $error = $client->get_last_error();

@@ -349,7 +349,7 @@ function local_credentium_resolve_category_config($courseid) {
         // The nearest category that does not follow its parent decides, switched on or off: one
         // that is off must not be overruled by a parent or by the global credentials.
         if ($catconfig && empty($catconfig->inheritparent)) {
-            $own = !empty($catconfig->apiurl) && !empty($catconfig->apikey);
+            $own = empty($catconfig->useglobal) && !empty($catconfig->apiurl) && !empty($catconfig->apikey);
             local_credentium_log('resolve_category_config - Found category config', [
                 'courseid' => $courseid,
                 'categoryid' => $category->id,

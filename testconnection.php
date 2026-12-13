@@ -55,7 +55,8 @@ echo $OUTPUT->header();
 if ($categoryid) {
     // Get category-specific credentials.
     $config = local_credentium_get_category_config($categoryid);
-    if ($config && $config->enabled && !empty($config->apiurl) && !empty($config->apikey)) {
+    $own = $config && $config->enabled && empty($config->useglobal);
+    if ($own && !empty($config->apiurl) && !empty($config->apikey)) {
         $apiurl = $config->apiurl;
         $apikey = $config->apikey;
         $source = get_string('testconnection_category_prefix', 'local_credentium', $category->name);

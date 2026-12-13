@@ -189,7 +189,8 @@ class local_credentium_category_settings_form extends moodleform {
 
         // Test connection button (only for custom credentials that are saved).
         $savedconfig = local_credentium_get_category_config($categoryid);
-        $credentialssaved = !empty($savedconfig) && !empty($savedconfig->apiurl) && !empty($savedconfig->apikey);
+        $credentialssaved = !empty($savedconfig) && empty($savedconfig->useglobal)
+            && !empty($savedconfig->apiurl) && !empty($savedconfig->apikey);
 
         if ($credentialssaved) {
             $testurl = new moodle_url(
@@ -281,7 +282,7 @@ if ($config) {
     local_credentium_log('Loading existing category config', ['categoryid' => $categoryid]);
 
     // Determine credentialsource based on whether custom credentials are configured.
-    if (!empty($config->apiurl) && !empty($config->apikey)) {
+    if (empty($config->useglobal) && !empty($config->apiurl) && !empty($config->apikey)) {
         $config->credentialsource = 'custom';
     } else {
         $config->credentialsource = 'global';

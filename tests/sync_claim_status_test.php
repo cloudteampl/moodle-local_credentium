@@ -604,6 +604,8 @@ final class sync_claim_status_test extends \advanced_testcase {
         $this->assertSame('issued', $row->remotestatus);
         $this->assertEquals($ids[$issuer], $row->keycategoryid);
         $this->assertEquals(0, get_config('local_credentium', 'claimlastrununmatched'));
+        // That another key was refused is of no concern once the right one was found.
+        $this->assertSame('', get_config('local_credentium', 'claimlastrunerror'));
 
         // From then on only the right one is asked.
         $calls->exchangeArray([]);

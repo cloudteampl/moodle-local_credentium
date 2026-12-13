@@ -183,8 +183,9 @@ class local_credentium_course_settings_form extends moodleform {
         global $DB;
 
         $config = local_credentium_resolve_category_config($courseid);
+        $global = html_writer::div(get_string('categoryinfo_global', 'local_credentium'), 'alert alert-info');
         if (empty($config->categoryid)) {
-            return html_writer::div(get_string('categoryinfo_global', 'local_credentium'), 'alert alert-info');
+            return $global;
         }
 
         $name = $DB->get_field('course_categories', 'name', ['id' => $config->categoryid]);
@@ -193,6 +194,9 @@ class local_credentium_course_settings_form extends moodleform {
             $heading = html_writer::tag('strong', get_string('category_credentium_disabled_heading', 'local_credentium'));
             $text = get_string('category_credentium_disabled', 'local_credentium', $name);
             return html_writer::div($heading . html_writer::empty_tag('br') . $text, 'alert alert-warning');
+        }
+        if (empty($config->keycategoryid)) {
+            return $global;
         }
         return html_writer::div(get_string('categoryinfo_inherited', 'local_credentium', $name), 'alert alert-info');
     }

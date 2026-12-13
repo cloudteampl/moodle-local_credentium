@@ -297,6 +297,22 @@ final class issue_credential_test extends \advanced_testcase {
         ));
     }
 
+    public function test_sending_again_does_not_wait_for_the_task_of_a_dead_process(): void {
+        global $DB;
+        $issuance = $this->issuance('failed');
+        issue_credential::insert_task((int) $issuance->id, 0);
+        // Moodle releases it only after an hour; one that is alive deletes it when it ends.
+        $DB->set_field('task_adhoc', 'timestarted', time(), ['component' => 'local_credentium']);
+
+        issue_credential::resend((int) $issuance->id);
+
+        $this->assertTrue($DB->record_exists_select(
+            'task_adhoc',
+            'component = :component AND timestarted IS NULL',
+            ['component' => 'local_credentium']
+        ));
+    }
+
     public function test_a_process_that_died_while_sending_does_not_lead_to_a_second_request(): void {
         global $DB;
         $issuance = $this->issuance();

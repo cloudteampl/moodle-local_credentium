@@ -120,6 +120,9 @@ class claim_client {
     /** @var string[] Identifiers from the last batch whose chunk never got an answer. */
     private $lastunanswered = [];
 
+    /** @var int Seconds to wait for an answer while a learner waits for the page. */
+    private const PROBE_TIMEOUT = 8;
+
     /**
      * Constructor.
      *
@@ -157,15 +160,17 @@ class claim_client {
         while (count($candidates) > 1) {
             $categoryid = array_key_first($candidates);
             $client = new self($candidates[$categoryid]->apiurl, $candidates[$categoryid]->apikey);
+            $client->set_max_attempts(1);
+            $client->set_timeout(self::PROBE_TIMEOUT);
             if (isset($client->get_status_batch([$row->credentialkey])[$row->credentialkey])) {
                 claimable::remember_key($row, $categoryid);
-                return $client;
-            }
-            if ($client->get_last_unanswered_ids() && !$client->last_error_was_auth()) {
+                $candidates = [$candidates[$categoryid]];
+            } else if ($client->get_last_unanswered_ids() && !$client->last_error_was_auth()) {
                 // No answer says nothing about whose it is. These are the likeliest.
-                return $client;
+                $candidates = [$candidates[$categoryid]];
+            } else {
+                unset($candidates[$categoryid]);
             }
-            unset($candidates[$categoryid]);
         }
         $config = array_values($candidates)[0] ?? null;
         return new self($config->apiurl ?? '', $config->apikey ?? '');
