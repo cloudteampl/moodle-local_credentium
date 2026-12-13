@@ -1,0 +1,152 @@
+<?php
+// This file is part of Moodle - http://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+
+/**
+ * Storing of the settings forms.
+ *
+ * @package    local_credentium
+ * @copyright  2026 CloudTeam Sp. z o.o.
+ * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
+ */
+
+namespace local_credentium\local;
+
+/**
+ * Stores what the global, category and course settings forms submit.
+ *
+ * Each form hides or disables its other fields while its "enabled" box is not ticked, and the
+ * browser does not send those. Switching something off therefore stores the switch and nothing
+ * else: taking the missing fields for empty ones would lose API keys, templates and the
+ * retention period.
+ */
+class settings {
+    /**
+     * Store the global settings form.
+     *
+     * @param \stdClass $data Submitted data.
+     * @return void
+     */
+    public static function save_global(\stdClass $data): void {
+        $enabled = !empty($data->enabled);
+        self::set('enabled', (int) $enabled);
+        if (!$enabled) {
+            return;
+        }
+        $apiurl = trim((string) ($data->apiurl ?? ''));
+        // Write-only field: an empty submission means "keep the saved key", but only for the
+        // server it was saved for. The key goes first, so the old one never meets a new address.
+        if (!empty($data->apikey)) {
+            local_credentium_set_global_apikey($data->apikey);
+        } else if (self::key_needed_again((string) get_config('local_credentium', 'apiurl'), $apiurl)) {
+            local_credentium_set_global_apikey('');
+        }
+        self::set('apiurl', $apiurl);
+        self::set('categorymode', (int) !empty($data->categorymode));
+        self::set('externalidfield', person_external_id::normalise_field((string) ($data->externalidfield ?? '')));
+        self::set('debuglog', (int) !empty($data->debuglog));
+        self::set('dataretention', (int) ($data->dataretention ?? 0) ?: YEARSECS);
+
+        $claimenabled = !empty($data->claimenabled);
+        self::set('claimenabled', (int) $claimenabled);
+        if ($claimenabled) {
+            self::set('showbanner', (int) !empty($data->showbanner));
+            // An empty interval means "leave the hand-edited cron schedule alone".
+            if (!empty($data->syncinterval)) {
+                local_credentium_apply_claim_sync_interval((int) $data->syncinterval);
+            }
+        }
+    }
+
+    /**
+     * Store the settings form of a category.
+     *
+     * @param int $categoryid Category whose permissions were checked, never one named by the form.
+     * @param \stdClass $data Submitted data.
+     * @return void
+     */
+    public static function save_category(int $categoryid, \stdClass $data): void {
+        $config = (object) ['categoryid' => $categoryid, 'enabled' => (int) !empty($data->enabled)];
+        if ($config->enabled) {
+            $config->paused = (int) !empty($data->paused);
+            $config->ratelimit = (int) ($data->ratelimit ?? 0) ?: null;
+            if (($data->credentialsource ?? '') === 'custom') {
+                $config->apiurl = trim((string) ($data->apiurl ?? ''));
+                // Write-only field: an empty submission means "keep the saved key", but only for
+                // the server it was saved for.
+                $saved = local_credentium_get_category_config($categoryid);
+                if (!empty($data->apikey)) {
+                    $config->apikey = $data->apikey;
+                } else if (!$saved || self::key_needed_again((string) $saved->apiurl, $config->apiurl)) {
+                    $config->apikey = null;
+                }
+            } else {
+                $config->apiurl = null;
+                $config->apikey = null;
+            }
+        }
+        local_credentium_save_category_config($config);
+    }
+
+    /**
+     * Store the settings form of a course.
+     *
+     * @param int $courseid Course whose permissions were checked, never one named by the form.
+     * @param \stdClass $data Submitted data.
+     * @return void
+     */
+    public static function save_course(int $courseid, \stdClass $data): void {
+        $config = (object) [
+            'courseid' => $courseid,
+            'enabled' => (int) !empty($data->enabled),
+            'issuancetrigger' => 'completion',
+        ];
+        if ($config->enabled) {
+            $config->templateid = $data->templateid;
+            $config->sendgrade = (int) !empty($data->sendgrade);
+        }
+        local_credentium_save_course_config($config);
+    }
+
+    /**
+     * Whether a saved API key has to be entered again for a new address.
+     *
+     * Nobody can read a saved key back. Somebody who may change the address could otherwise
+     * have it sent to a server of their own. The forms ask for the key then; the functions
+     * above drop it if nobody did.
+     *
+     * @param string $saved Address the key was saved for.
+     * @param string $new Address submitted now.
+     * @return bool
+     */
+    public static function key_needed_again(string $saved, string $new): bool {
+        $server = static function (string $url): string {
+            $parts = parse_url(trim($url)) ?: [];
+            return strtolower(($parts['scheme'] ?? '') . '://' . ($parts['host'] ?? '') . ':' . ($parts['port'] ?? ''));
+        };
+        return $server($saved) !== $server($new);
+    }
+
+    /**
+     * Store one global setting.
+     *
+     * @param string $name Setting name.
+     * @param string|int $value New value.
+     * @return void
+     */
+    private static function set(string $name, $value): void {
+        set_config($name, $value, 'local_credentium');
+    }
+}

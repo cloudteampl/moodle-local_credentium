@@ -34,6 +34,8 @@ use local_credentium\local\claim_config;
 final class claim_config_test extends \advanced_testcase {
     public function setUp(): void {
         parent::setUp();
+        global $CFG;
+        require_once($CFG->dirroot . '/local/credentium/lib.php');
         $this->resetAfterTest(true);
         claim_config::reset_cache();
     }
@@ -122,5 +124,59 @@ final class claim_config_test extends \advanced_testcase {
 
         $this->assertNotNull($credentials);
         $this->assertSame('https://issuer.example.com', $credentials->apiurl);
+    }
+
+    /**
+     * A credential is asked about with the credentials it was requested with.
+     *
+     * @param string|null $issuedin Category whose credentials were used, null for the global ones.
+     * @param string $expected Host that has to be asked.
+     * @dataProvider moved_course_provider
+     */
+    public function test_a_moved_course_keeps_its_credentials_claimable(?string $issuedin, string $expected): void {
+        global $DB;
+        set_config('categorymode', 1, 'local_credentium');
+        set_config('apiurl', 'https://global.example.com/api', 'local_credentium');
+        local_credentium_set_global_apikey('global.key');
+        $ids = [];
+        foreach (['a', 'b', 'c'] as $name) {
+            $ids[$name] = $this->getDataGenerator()->create_category()->id;
+            $own = ['apiurl' => "https://$name.example.com/api", 'apikey' => "$name.key"];
+            local_credentium_save_category_config(
+                (object) (['categoryid' => $ids[$name], 'enabled' => 1] + ($name === 'c' ? [] : $own))
+            );
+        }
+        $course = $this->getDataGenerator()->create_course(['category' => $ids['b']]);
+        $issuanceid = $DB->insert_record('local_credentium_issuances', (object) [
+            'userid' => 2,
+            'courseid' => $course->id,
+            'categoryid' => $issuedin === null ? null : $ids[$issuedin],
+            'templateid' => 'tmpl-1',
+            'status' => 'issued',
+            'timecreated' => time(),
+            'timemodified' => time(),
+        ]);
+        $row = (object) ['issuanceid' => $issuanceid, 'courseid' => $course->id];
+
+        $this->assertSame("https://$expected.example.com", claim_config::for_row($row)->apiurl);
+
+        // Without the issuance (cleaned up since) only the course is left to go by.
+        $DB->delete_records('local_credentium_issuances');
+        claim_config::reset_cache();
+        $this->assertSame('https://b.example.com', claim_config::for_row($row)->apiurl);
+    }
+
+    /**
+     * Where a credential was requested, and who has to be asked about it.
+     *
+     * @return array
+     */
+    public static function moved_course_provider(): array {
+        return [
+            'the course moved to another category' => ['a', 'a'],
+            'the course stayed' => ['b', 'b'],
+            'the category used the global credentials' => ['c', 'global'],
+            'before the category had credentials' => [null, 'global'],
+        ];
     }
 }

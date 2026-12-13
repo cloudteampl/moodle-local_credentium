@@ -33,4 +33,8 @@ $observers = [
         'eventname' => '\core\event\user_deleted',
         'callback' => '\local_credentium\observer::user_deleted',
     ],
+    [
+        'eventname' => '\core\event\course_category_deleted',
+        'callback' => '\local_credentium\observer::course_category_deleted',
+    ],
 ];

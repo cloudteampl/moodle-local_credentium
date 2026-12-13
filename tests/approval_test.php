@@ -106,13 +106,14 @@ final class approval_test extends \advanced_testcase {
         return [
             'pending' => ['pending', 0, true, true, true],
             'retrying' => ['retrying', 0, true, true, true],
-            'failed' => ['failed', 0, true, false, true],
+            'failed' => ['failed', 0, true, false, false],
             'issued' => ['issued', 0, false, true, false],
             'waiting' => [approval::ISSUANCE_AWAITING, -5, false, true, false],
             'waiting past its deadline' => [approval::ISSUANCE_AWAITING, 1, false, true, false],
+            'waiting, no answer for long' => [approval::ISSUANCE_AWAITING, 60, true, true, false],
             'rejected' => [approval::ISSUANCE_REJECTED, 60, true, true, false],
             'expired, restorable' => [approval::ISSUANCE_EXPIRED, 29, false, true, false],
-            'expired, nobody asked since' => [approval::ISSUANCE_EXPIRED, 60, false, true, false],
+            'expired, no answer for long' => [approval::ISSUANCE_EXPIRED, 60, true, true, false],
         ];
     }
 
@@ -122,13 +123,14 @@ final class approval_test extends \advanced_testcase {
         $issuance = $this->issuance(approval::ISSUANCE_EXPIRED, 'rq-1', time() - 40 * DAYSECS);
 
         $this->assertCount(1, claimable::get_pollable());
-        $this->assertFalse(approval::may_resend($issuance));
+        $this->assertTrue(approval::resend_is_risky($issuance), 'Only with a warning.');
         $this->assertTrue(approval::blocks_new_request($issuance));
 
         $this->poll('rq-1', 'failed', approval::EXPIRED, -40);
 
         $this->assertCount(0, claimable::get_pollable(), 'It can no longer be restored.');
         $this->assertTrue(approval::may_resend($issuance));
+        $this->assertFalse(approval::resend_is_risky($issuance));
         $this->assertFalse(approval::blocks_new_request($issuance));
         $rows = claimable::list_for_user((int) $issuance->userid);
         $this->assertSame(approval::ISSUANCE_EXPIRED, claimable::display_status(reset($rows)));

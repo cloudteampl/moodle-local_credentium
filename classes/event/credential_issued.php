@@ -52,7 +52,7 @@ class credential_issued extends \core\event\base {
      * @return string
      */
     public function get_description() {
-        return "The user with id '$this->userid' was issued a credential with id '{$this->other['credentialid']}' " .
+        return "The user with id '$this->relateduserid' was issued a credential with id '{$this->other['credentialid']}' " .
                "for course with id '$this->courseid'.";
     }
 

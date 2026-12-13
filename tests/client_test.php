@@ -69,8 +69,8 @@ final class client_test extends \advanced_testcase {
         $this->assertSame(gmmktime(9, 0, 0, 12, 18, 2026), $result->approval->expires);
     }
 
-    public function test_an_answer_without_an_id_is_a_failure(): void {
-        $this->expectException(\moodle_exception::class);
+    public function test_an_answer_without_an_id_leaves_the_outcome_open(): void {
+        $this->expectExceptionMessage(get_string('error:noanswer', 'local_credentium'));
         $this->issue($this->make_client(202, ['status' => 'processing']));
     }
 
@@ -84,20 +84,56 @@ final class client_test extends \advanced_testcase {
         $this->issue($client);
     }
 
+    public function test_templates_come_from_the_cache_until_they_are_refreshed(): void {
+        $client = $this->make_client(200, [['id' => 't1', 'title' => 'Old']]);
+        $client->get_templates();
+        $client->get_templates();
+        $this->assertCount(1, $client->requests);
+
+        $changed = $this->make_client(200, [['id' => 't1', 'title' => 'New'], ['id' => 't2', 'title' => 'Second']]);
+        $changed->get_templates(true);
+
+        $this->assertCount(1, $changed->requests);
+        $this->assertSame(['New', 'Second'], array_column($changed->get_templates(), 'title'));
+    }
+
+    public function test_the_global_key_is_never_sent_to_another_address(): void {
+        set_config('apiurl', 'https://global.example.com/api', 'local_credentium');
+        local_credentium_set_global_apikey('global.key');
+
+        // A category with an address of its own, whose key is missing.
+        $client = $this->make_client(200, [], 'https://tenant.example.com/api', '');
+        $client->get_templates();
+
+        $this->assertStringStartsWith('https://global.example.com/', $client->requests[0]['url']);
+        $this->assertContains('API-KEY: global.key', $client->requests[0]['headers']);
+    }
+
+    public function test_nothing_the_api_answers_is_printed(): void {
+        // Templates are fetched while a page is being built.
+        $client = $this->make_client(404, ['error' => 'Not here']);
+        ob_start();
+        try {
+            $client->get_templates();
+            $this->fail('A failed request must be reported');
+        } catch (\moodle_exception $e) {
+            $this->assertStringContainsString('Not here', $e->getMessage());
+            $this->assertStringContainsString('HTTP Code: 404', $e->debuginfo);
+        } finally {
+            $output = ob_get_clean();
+        }
+        $this->assertSame('', $output);
+    }
+
     /**
-     * Request one credential, swallowing the client's trace output.
+     * Request one credential.
      *
      * @param \local_credentium\api\client $client Client under test.
      * @return \stdClass
      */
     private function issue(\local_credentium\api\client $client): \stdClass {
         $user = (object) ['id' => 1, 'email' => 'a@example.com', 'firstname' => 'A', 'lastname' => 'B'];
-        ob_start();
-        try {
-            return $client->issue_credential('tmpl-1', $user, new \stdClass());
-        } finally {
-            ob_end_clean();
-        }
+        return $client->issue_credential('tmpl-1', $user, new \stdClass());
     }
 
     /**
@@ -105,10 +141,17 @@ final class client_test extends \advanced_testcase {
      *
      * @param int $httpcode Status to answer with.
      * @param array $body Response body.
+     * @param string $apiurl Configured address.
+     * @param string $apikey Configured key.
      * @return \local_credentium\api\client
      */
-    private function make_client(int $httpcode, array $body) {
-        return new class ($httpcode, $body) extends \local_credentium\api\client {
+    private function make_client(
+        int $httpcode,
+        array $body,
+        string $apiurl = 'https://api.example.com/api',
+        string $apikey = 'pub.key'
+    ) {
+        return new class ($httpcode, $body, $apiurl, $apikey) extends \local_credentium\api\client {
             /** @var array[] Captured requests. */
             public array $requests = [];
             /** @var int Status to answer with. */
@@ -121,9 +164,11 @@ final class client_test extends \advanced_testcase {
              *
              * @param int $httpcode Status to answer with.
              * @param array $body Response body.
+             * @param string $apiurl Configured address.
+             * @param string $apikey Configured key.
              */
-            public function __construct(int $httpcode, array $body) {
-                parent::__construct('https://api.example.com/api', 'pub.key');
+            public function __construct(int $httpcode, array $body, string $apiurl, string $apikey) {
+                parent::__construct($apiurl, $apikey);
                 $this->httpcode = $httpcode;
                 $this->body = $body;
             }
@@ -138,7 +183,7 @@ final class client_test extends \advanced_testcase {
              * @return array [http_code, response_body, curl_info]
              */
             protected function raw_request(string $method, string $url, array $headers, ?string $body): array {
-                $this->requests[] = ['method' => $method, 'url' => $url, 'body' => $body];
+                $this->requests[] = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body];
                 return [$this->httpcode, json_encode($this->body), []];
             }
         };

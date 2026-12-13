@@ -62,15 +62,6 @@ class observer {
             return;
         }
 
-        // Check if category config is paused.
-        if (!empty($config->paused)) {
-            local_credentium_log('Issuance skipped - category is paused', [
-                'courseid' => $courseid,
-                'categoryid' => $config->categoryid ?? null,
-            ]);
-            return;
-        }
-
         // Always use completion trigger now.
         if ($config->issuancetrigger !== 'completion') {
             return;
@@ -178,5 +169,25 @@ class observer {
         // Remove the user's claim tracking rows too, and drop their cached counts.
         $DB->delete_records(\local_credentium\local\claimable::TABLE, ['userid' => $userid]);
         \local_credentium\local\claimable::purge_cache((int) $userid);
+    }
+
+    /**
+     * Forget the configuration, and with it the API key, of a deleted category.
+     *
+     * Kept, switched off, for as long as credentials depend on it: learners can claim those
+     * only with the key they were requested with.
+     *
+     * @param \core\event\course_category_deleted $event The category deletion event.
+     * @return void
+     */
+    public static function course_category_deleted(\core\event\course_category_deleted $event): void {
+        global $DB;
+        $category = ['categoryid' => $event->objectid];
+        if ($DB->record_exists('local_credentium_issuances', $category)) {
+            $DB->set_field('local_credentium_category_config', 'enabled', 0, $category);
+        } else {
+            $DB->delete_records('local_credentium_category_config', $category);
+        }
+        $DB->delete_records('local_credentium_templates_cache', $category);
     }
 }

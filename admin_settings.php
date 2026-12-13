@@ -27,8 +27,10 @@ require_once($CFG->libdir . '/formslib.php');
 require_once($CFG->libdir . '/adminlib.php');
 require_once(__DIR__ . '/lib.php');
 
+use local_credentium\local\settings;
+
 require_login();
-require_capability('moodle/site:config', context_system::instance());
+require_capability('local/credentium:manage', context_system::instance());
 
 admin_externalpage_setup('local_credentium');
 
@@ -243,6 +245,13 @@ class local_credentium_admin_settings_form extends moodleform {
                     $errors['apiurl'] = get_string('error:invalidapiurl', 'local_credentium');
                 }
             }
+
+            if (
+                !empty($data['apiurl']) && empty($data['apikey']) && local_credentium_get_global_apikey() !== ''
+                    && settings::key_needed_again((string) get_config('local_credentium', 'apiurl'), $data['apiurl'])
+            ) {
+                $errors['apikey'] = get_string('error:keyneededagain', 'local_credentium');
+            }
         }
 
         return $errors;
@@ -279,30 +288,7 @@ $mform->set_data($config);
 if ($mform->is_cancelled()) {
     redirect(new moodle_url('/admin/plugins.php', ['subtype' => 'local']));
 } else if ($data = $mform->get_data()) {
-    // Save settings.
-    set_config('enabled', !empty($data->enabled) ? 1 : 0, 'local_credentium');
-    set_config('apiurl', !empty($data->apiurl) ? trim($data->apiurl) : '', 'local_credentium');
-    // Write-only field: an empty submission means "keep the saved key".
-    if (!empty($data->apikey)) {
-        local_credentium_set_global_apikey($data->apikey);
-    }
-    set_config('categorymode', !empty($data->categorymode) ? 1 : 0, 'local_credentium');
-    set_config(
-        'externalidfield',
-        \local_credentium\local\person_external_id::normalise_field((string) ($data->externalidfield ?? '')),
-        'local_credentium'
-    );
-    set_config('claimenabled', !empty($data->claimenabled) ? 1 : 0, 'local_credentium');
-    set_config('showbanner', !empty($data->showbanner) ? 1 : 0, 'local_credentium');
-    // An empty interval means "leave the hand-edited cron schedule alone".
-    if (!empty($data->syncinterval)) {
-        local_credentium_apply_claim_sync_interval((int) $data->syncinterval);
-    }
-    set_config('debuglog', !empty($data->debuglog) ? 1 : 0, 'local_credentium');
-    set_config('dataretention', !empty($data->dataretention) ? (int)$data->dataretention : 365 * DAYSECS, 'local_credentium');
-
-    // Clear caches.
-    cache_helper::purge_by_definition('core', 'config');
+    settings::save_global($data);
 
     redirect(
         new moodle_url('/local/credentium/admin_settings.php'),

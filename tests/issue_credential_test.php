@@ -250,6 +250,23 @@ final class issue_credential_test extends \advanced_testcase {
         $this->assertLessThanOrEqual(time(), reset($tasks)->nextruntime);
     }
 
+    public function test_a_retry_joins_a_task_that_is_already_waiting(): void {
+        global $DB;
+        $issuance = $this->issuance();
+        $other = $this->issuance();
+        // Queued twice by an earlier version.
+        issue_credential::insert_task((int) $issuance->id, 0);
+        issue_credential::insert_task((int) $other->id, 0);
+
+        // An administrator runs it by hand, and Credentium cannot be reached.
+        $this->run_task($issuance, $this->answering(0, ''));
+
+        $tasks = $DB->get_records('task_adhoc', ['component' => 'local_credentium']);
+        $this->assertCount(2, $tasks);
+        $this->assertGreaterThan(time(), $tasks[issue_credential::queued()[$issuance->id]]->nextruntime);
+        $this->assertLessThanOrEqual(time(), $tasks[issue_credential::queued()[$other->id]]->nextruntime);
+    }
+
     public function test_a_lost_task_is_replaced(): void {
         global $DB;
         $recent = $this->issuance('retrying');
@@ -281,6 +298,182 @@ final class issue_credential_test extends \advanced_testcase {
         $this->assertEquals($issuance, $this->reload($issuance));
     }
 
+    public function test_a_paused_category_holds_its_credentials(): void {
+        global $DB;
+        $this->limit_category(0, 1);
+        \core\event\course_completed::create([
+            'objectid' => $this->course->id,
+            'relateduserid' => $this->user->id,
+            'context' => \context_course::instance($this->course->id),
+            'courseid' => $this->course->id,
+            'other' => ['relateduserid' => $this->user->id],
+        ])->trigger();
+        $issuance = $DB->get_record('local_credentium_issuances', ['userid' => $this->user->id], '*', MUST_EXIST);
+
+        $this->run_task($issuance);
+        $this->assertSame('pending', $this->reload($issuance)->status);
+        $this->assertArrayHasKey($issuance->id, issue_credential::queued());
+    }
+
+    public function test_waiting_for_the_grade_does_not_use_up_the_attempts_at_credentium(): void {
+        // The grade took five attempts. One network error later it must still be tried again.
+        $issuance = $this->issuance('retrying', ['attempts' => 5]);
+        $failing = $this->answering(0, '');
+
+        $this->run_task($issuance, $failing);
+        $this->assertSame('retrying', $this->reload($issuance)->status);
+
+        $this->assertSame('failed', $this->run_queued_until_settled($issuance, $failing));
+        $this->assertCount(3, $failing->calls);
+    }
+
+    /**
+     * When it is not known whether Credentium has the request, a person has to look.
+     *
+     * @param int $httpcode HTTP code, 0 for none.
+     * @param int $sent Bytes of the request that were sent.
+     * @param bool $unknown Whether Credentium may have accepted it.
+     * @dataProvider unanswered_provider
+     */
+    public function test_a_request_without_an_answer_is_not_repeated(int $httpcode, int $sent, bool $unknown): void {
+        $issuance = $this->issuance();
+
+        $this->run_task($issuance, $this->answering($httpcode, '', $sent));
+
+        $stored = $this->reload($issuance);
+        $this->assertSame($unknown ? 'failed' : 'retrying', $stored->status);
+        $this->assertSame($unknown, approval::resend_is_risky($stored));
+        $this->assertTrue(approval::blocks_new_request($stored));
+        $this->assertSame($unknown, issue_credential::queued() === []);
+    }
+
+    /**
+     * How a request can end without a usable answer.
+     *
+     * @return array
+     */
+    public static function unanswered_provider(): array {
+        return [
+            'no connection' => [0, 0, false],
+            'timed out after it was sent' => [0, 180, true],
+            'the gateway timed out' => [504, 180, true],
+            'refused by a busy server' => [503, 180, false],
+        ];
+    }
+
+    public function test_sending_again_starts_over_with_the_present_template(): void {
+        global $DB;
+        $issuance = $this->issuance('failed', ['attempts' => 3, 'errorcode' => 'API_ERROR', 'errormessage' => 'No such template']);
+        $DB->set_field('local_credentium_course_config', 'templateid', 'tmpl-2', ['courseid' => $this->course->id]);
+
+        $this->assertTrue(issue_credential::resend((int) $issuance->id));
+        $this->assertTrue(issue_credential::resend((int) $issuance->id), 'Asking twice is harmless.');
+
+        $stored = $this->reload($issuance);
+        $this->assertSame(['pending', '0', 'tmpl-2'], [$stored->status, (string) $stored->attempts, $stored->templateid]);
+        $this->assertNull($stored->errorcode);
+        $this->assertSame(1, $DB->count_records('task_adhoc', ['component' => 'local_credentium']));
+    }
+
+    public function test_a_request_nobody_can_ask_about_can_be_replaced(): void {
+        global $DB;
+        $issuance = $this->issuance();
+        \curl::mock_response($this->waiting_answer('rq-1'));
+        $this->run_task($issuance);
+        $this->assertFalse(issue_credential::resend((int) $issuance->id), 'It is with an approver.');
+
+        // The API key was replaced by one of another organisation; no answer since.
+        $DB->set_field(claimable::TABLE, 'approvalexpires', time() - 40 * DAYSECS, ['credentialkey' => 'rq-1']);
+        $this->assertTrue(issue_credential::resend((int) $issuance->id));
+        \curl::mock_response($this->waiting_answer('rq-2'));
+        $this->run_task($issuance);
+
+        $rows = claimable::list_for_user((int) $this->user->id);
+        $this->assertSame(['rq-2'], array_values(array_column($rows, 'credentialkey')));
+    }
+
+    public function test_a_credential_issued_in_the_meantime_is_not_sent_again(): void {
+        $issuance = $this->issuance('issued', ['credentialid' => 'rq-1']);
+
+        $this->assertFalse(issue_credential::resend((int) $issuance->id));
+        $this->assertEquals($issuance, $this->reload($issuance));
+    }
+
+    public function test_the_grade_sent_is_the_recalculated_one(): void {
+        global $DB, $CFG;
+        require_once($CFG->libdir . '/gradelib.php');
+        $DB->set_field('local_credentium_course_config', 'sendgrade', 1, ['courseid' => $this->course->id]);
+        $item = new \grade_item($this->getDataGenerator()->create_grade_item(['courseid' => $this->course->id]), false);
+        $item->update_final_grade($this->user->id, 40, 'test');
+        grade_regrade_final_grades($this->course->id);
+
+        // Something else in the course changed, so the totals are due for all. Then the last
+        // grade came in: Moodle stores it, but leaves the total at 40 until then.
+        \grade_item::fetch_course_item($this->course->id)->force_regrading();
+        $DB->set_field('grade_grades', 'finalgrade', 95, ['itemid' => $item->id, 'userid' => $this->user->id]);
+        $DB->set_field('grade_grades', 'rawgrade', 95, ['itemid' => $item->id, 'userid' => $this->user->id]);
+
+        $task = $this->answering(202, json_encode(['status' => 'processing', 'issueRequestId' => 'rq-1']));
+        $this->run_task($this->issuance('pending', ['timecompleted' => time()]), $task);
+
+        $this->assertSame('95', json_decode($task->calls[0])->grade);
+    }
+
+    public function test_an_unreadable_acceptance_is_not_repeated(): void {
+        foreach (['', '{"status":"processing"}', '<html>'] as $body) {
+            $issuance = $this->issuance();
+            $this->run_task($issuance, $this->answering(202, $body));
+            $this->assertSame('failed', $this->reload($issuance)->status, $body);
+            $this->assertTrue(approval::resend_is_risky($this->reload($issuance)), $body);
+        }
+    }
+
+    public function test_the_learner_is_written_to_in_their_language(): void {
+        global $DB;
+        $this->install_polish();
+        $DB->set_field('user', 'lang', 'pl', ['id' => $this->user->id]);
+        $messages = $this->redirectMessages();
+        \curl::mock_response(json_encode(['status' => 'processing', 'issueRequestId' => 'rq-1']));
+
+        $this->run_task($this->issuance());
+
+        $expected = get_string_manager()->get_string('notification:credentialissued_subject', 'local_credentium', null, 'pl');
+        $this->assertNotSame(get_string('notification:credentialissued_subject', 'local_credentium'), $expected);
+        $this->assertSame($expected, $messages->get_messages()[0]->subject);
+    }
+
+    public function test_nothing_is_sent_while_the_plugin_is_off(): void {
+        $issuance = $this->issuance();
+        set_config('enabled', 0, 'local_credentium');
+        $task = $this->answering(0, '');
+
+        $this->run_task($issuance, $task);
+
+        $this->assertCount(0, $task->calls);
+        $this->assertEquals($issuance, $this->reload($issuance));
+    }
+
+    public function test_the_credentials_in_use_are_recorded(): void {
+        // The course moved to another category between the completion and the request.
+        $issuance = $this->issuance('pending', ['categoryid' => null]);
+        $this->limit_category(0);
+        \curl::mock_response(json_encode(['status' => 'processing', 'issueRequestId' => 'rq-1']));
+
+        $this->run_task($issuance);
+
+        $this->assertEquals($this->course->category, $this->reload($issuance)->categoryid);
+    }
+
+    public function test_a_deleted_course_ends_the_issuance(): void {
+        $issuance = $this->issuance();
+        delete_course($this->course, false);
+        \context_helper::reset_caches();
+
+        $this->run_task($issuance);
+
+        $this->assertSame('failed', $this->reload($issuance)->status);
+    }
+
     public function test_the_rate_limit_counts_requests_not_approvals(): void {
         $this->limit_category(2);
         // Submitted yesterday, approved a moment ago: not a reason to hold anything back.
@@ -304,19 +497,89 @@ final class issue_credential_test extends \advanced_testcase {
     /**
      * Configure the course's category with its own credentials and an hourly limit.
      *
-     * @param int $limit Requests per hour.
+     * @param int $limit Requests per hour, 0 for no limit.
+     * @param int $paused Whether issuing is paused.
      * @return void
      */
-    private function limit_category(int $limit): void {
+    private function limit_category(int $limit, int $paused = 0): void {
         set_config('categorymode', 1, 'local_credentium');
         local_credentium_save_category_config((object) [
             'categoryid' => $this->course->category,
             'enabled' => 1,
             'apiurl' => 'https://api.example.invalid/api',
             'apikey' => 'pub.key',
-            'paused' => 0,
-            'ratelimit' => $limit,
+            'paused' => $paused,
+            'ratelimit' => $limit ?: null,
         ]);
+    }
+
+    /**
+     * A task for which Credentium always answers the same.
+     *
+     * @param int $httpcode HTTP code, 0 for none.
+     * @param string $body Response body.
+     * @param int $sent Bytes of the request that were sent.
+     * @return issue_credential
+     */
+    private function answering(int $httpcode, string $body, int $sent = 0): issue_credential {
+        $task = new class extends issue_credential {
+            /** @var array The answer. */
+            public array $answer = [];
+            /** @var \ArrayObject Bodies of the requests made. */
+            public \ArrayObject $calls;
+
+            /**
+             * Client that does not reach the network.
+             *
+             * @param \stdClass $courseconfig Resolved course configuration.
+             * @return \local_credentium\api\client
+             */
+            protected function create_client(\stdClass $courseconfig): \local_credentium\api\client {
+                $client = new class ($courseconfig->apiurl, $courseconfig->apikey) extends \local_credentium\api\client {
+                    /** @var array The answer. */
+                    public array $answer = [];
+                    /** @var \ArrayObject Bodies of the requests made. */
+                    public \ArrayObject $calls;
+
+                    /**
+                     * Record the request and return the canned answer.
+                     *
+                     * @param string $method HTTP method.
+                     * @param string $url Request URL.
+                     * @param string[] $headers Request headers.
+                     * @param string|null $body Request body.
+                     * @return array [http_code, response_body, curl_info]
+                     */
+                    protected function raw_request(string $method, string $url, array $headers, ?string $body): array {
+                        $this->calls[] = $body;
+                        return $this->answer;
+                    }
+                };
+                $client->answer = $this->answer;
+                $client->calls = $this->calls;
+                return $client;
+            }
+        };
+        $task->answer = [$httpcode, $body, ['size_upload' => $sent]];
+        $task->calls = new \ArrayObject();
+        return $task;
+    }
+
+    /**
+     * Run the task again for as long as it schedules another attempt.
+     *
+     * @param \stdClass $issuance Issuance to process.
+     * @param issue_credential $task Task to run.
+     * @return string The final status.
+     */
+    private function run_queued_until_settled(\stdClass $issuance, issue_credential $task): string {
+        global $DB;
+        for ($i = 0; $i < 10 && $queued = issue_credential::queued(); $i++) {
+            $data = json_decode($DB->get_field('task_adhoc', 'customdata', ['id' => $queued[$issuance->id]]));
+            $DB->delete_records('task_adhoc', ['id' => $queued[$issuance->id]]);
+            $this->run_task($issuance, $task, (array) $data);
+        }
+        return $this->reload($issuance)->status;
     }
 
     /**
@@ -365,11 +628,12 @@ final class issue_credential_test extends \advanced_testcase {
      *
      * @param \stdClass $issuance Issuance to process.
      * @param issue_credential|null $task Task to run instead of the real one.
+     * @param array $data Further custom data.
      * @return string
      */
-    private function run_task(\stdClass $issuance, ?issue_credential $task = null): string {
+    private function run_task(\stdClass $issuance, ?issue_credential $task = null, array $data = []): string {
         $task ??= new issue_credential();
-        $task->set_custom_data(['issuanceid' => $issuance->id]);
+        $task->set_custom_data($data + ['issuanceid' => $issuance->id]);
         ob_start();
         try {
             $task->execute();
@@ -410,5 +674,17 @@ final class issue_credential_test extends \advanced_testcase {
      */
     private function issued_events(\phpunit_event_sink $sink): array {
         return array_filter($sink->get_events(), fn($event) => $event instanceof credential_issued);
+    }
+
+    /**
+     * Install Polish, for which the plugin has its own translation.
+     *
+     * @return void
+     */
+    private function install_polish(): void {
+        global $CFG;
+        $folder = make_writable_directory($CFG->langotherroot . '/pl');
+        file_put_contents($folder . '/langconfig.php', '<?php $string["thislanguage"] = "Polski";');
+        get_string_manager(true)->reset_caches();
     }
 }

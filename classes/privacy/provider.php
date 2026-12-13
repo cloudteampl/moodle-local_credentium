@@ -41,6 +41,12 @@ class provider implements
     \core_privacy\local\metadata\provider,
     \core_privacy\local\request\core_userlist_provider,
     \core_privacy\local\request\plugin\provider {
+    /** @var string Name of an issuance's template, from the cache of the category it belongs to. */
+    private const TEMPLATE_NAME = "(SELECT MAX(lctc.name)
+                                      FROM {local_credentium_templates_cache} lctc
+                                     WHERE lctc.templateid = lci.templateid
+                                       AND COALESCE(lctc.categoryid, 0) = COALESCE(lci.categoryid, 0))";
+
     /**
      * Return the fields which contain personal data.
      *
@@ -55,8 +61,14 @@ class provider implements
                 'userid' => 'privacy:metadata:local_credentium_issuances:userid',
                 'courseid' => 'privacy:metadata:local_credentium_issuances:courseid',
                 'credentialid' => 'privacy:metadata:local_credentium_issuances:credentialid',
+                'templateid' => 'privacy:metadata:local_credentium_issuances:templateid',
                 'status' => 'privacy:metadata:local_credentium_issuances:status',
+                'grade' => 'privacy:metadata:local_credentium_issuances:grade',
+                'errormessage' => 'privacy:metadata:local_credentium_issuances:errormessage',
+                'timecompleted' => 'privacy:metadata:local_credentium_issuances:timecompleted',
                 'timecreated' => 'privacy:metadata:local_credentium_issuances:timecreated',
+                'timesubmitted' => 'privacy:metadata:local_credentium_issuances:timesubmitted',
+                'timeissued' => 'privacy:metadata:local_credentium_issuances:timeissued',
             ],
             'privacy:metadata:local_credentium_issuances'
         );
@@ -86,7 +98,6 @@ class provider implements
                 'externalid' => 'privacy:metadata:credentium_api:externalid',
                 'firstname' => 'privacy:metadata:credentium_api:firstname',
                 'lastname' => 'privacy:metadata:credentium_api:lastname',
-                'coursename' => 'privacy:metadata:credentium_api:coursename',
                 'grade' => 'privacy:metadata:credentium_api:grade',
                 'templateid' => 'privacy:metadata:credentium_api:templateid',
                 'issuerequestid' => 'privacy:metadata:credentium_api:issuerequestid',
@@ -177,9 +188,8 @@ class provider implements
         foreach ($contextlist->get_contexts() as $context) {
             if ($context->contextlevel == CONTEXT_COURSE) {
                 // Export credential issuances for this course.
-                $sql = "SELECT lci.*, lctc.name as templatename
+                $sql = "SELECT lci.*, " . self::TEMPLATE_NAME . " AS templatename
                           FROM {local_credentium_issuances} lci
-                     LEFT JOIN {local_credentium_templates_cache} lctc ON lctc.templateid = lci.templateid
                          WHERE lci.userid = :userid
                            AND lci.courseid = :courseid
                       ORDER BY lci.timecreated";
@@ -199,7 +209,10 @@ class provider implements
                             'credentialid' => $issuance->credentialid,
                             'status' => get_string('status_' . $issuance->status, 'local_credentium'),
                             'grade' => $issuance->grade,
+                            'error' => $issuance->errormessage,
+                            'timecompleted' => $issuance->timecompleted ? transform::datetime($issuance->timecompleted) : '',
                             'timecreated' => transform::datetime($issuance->timecreated),
+                            'timesubmitted' => $issuance->timesubmitted ? transform::datetime($issuance->timesubmitted) : '',
                             'timeissued' => $issuance->timeissued ? transform::datetime($issuance->timeissued) : '',
                         ];
                     }
@@ -211,9 +224,8 @@ class provider implements
                 }
             } else if ($context->contextlevel == CONTEXT_USER && $context->instanceid == $userid) {
                 // Export all credential issuances for this user.
-                $sql = "SELECT lci.*, lctc.name as templatename, c.fullname as coursename
+                $sql = "SELECT lci.*, " . self::TEMPLATE_NAME . " AS templatename, c.fullname AS coursename
                           FROM {local_credentium_issuances} lci
-                     LEFT JOIN {local_credentium_templates_cache} lctc ON lctc.templateid = lci.templateid
                      LEFT JOIN {course} c ON c.id = lci.courseid
                          WHERE lci.userid = :userid
                       ORDER BY lci.timecreated";
@@ -230,7 +242,10 @@ class provider implements
                             'credentialid' => $issuance->credentialid,
                             'status' => get_string('status_' . $issuance->status, 'local_credentium'),
                             'grade' => $issuance->grade,
+                            'error' => $issuance->errormessage,
+                            'timecompleted' => $issuance->timecompleted ? transform::datetime($issuance->timecompleted) : '',
                             'timecreated' => transform::datetime($issuance->timecreated),
+                            'timesubmitted' => $issuance->timesubmitted ? transform::datetime($issuance->timesubmitted) : '',
                             'timeissued' => $issuance->timeissued ? transform::datetime($issuance->timeissued) : '',
                         ];
                     }

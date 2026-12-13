@@ -52,6 +52,9 @@ class claimable {
     /** @var string Remote status: unclassifiable. */
     public const STATUS_UNKNOWN = 'unknown';
 
+    /** @var int How long after a credential was requested its failure is followed, in seconds. */
+    private const FAILED_FOLLOWED = 90 * DAYSECS;
+
     /**
      * Cached count of banner-worthy credentials for a user.
      *
@@ -269,8 +272,9 @@ class claimable {
     /**
      * Condition for rows whose remote status can still change.
      *
-     * Claimed and failed are final, with one exception: a request whose approval expired
-     * counts as failed, yet stays open until Credentium can no longer restore it.
+     * Only "claimed" is final. Credentium retries a failed credential under the same id, by
+     * itself or when somebody asks it to, so a failure is followed for a while. One without
+     * approval is final, unless it expired and can still be restored.
      *
      * @param bool $approvalsonly Only rows that depend on an approval.
      * @return array [string $sql, array $params]
@@ -281,8 +285,17 @@ class claimable {
             return [$sql, $params];
         }
         return [
-            "((remotestatus <> :claimed AND remotestatus <> :failed) OR $sql)",
-            $params + ['claimed' => self::STATUS_CLAIMED, 'failed' => self::STATUS_FAILED],
+            "(remotestatus NOT IN (:claimed, :failed)
+                OR (remotestatus = :failedlately AND timecreated > :failedsince
+                    AND (approvalstate IS NULL OR approvalstate = :approved))
+                OR $sql)",
+            $params + [
+                'claimed' => self::STATUS_CLAIMED,
+                'failed' => self::STATUS_FAILED,
+                'failedlately' => self::STATUS_FAILED,
+                'failedsince' => time() - self::FAILED_FOLLOWED,
+                'approved' => approval::APPROVED,
+            ],
         ];
     }
 
@@ -480,10 +493,10 @@ class claimable {
                 return false;
             }
             self::write_status($row, $normalized, $current !== $normalized);
-            if (!in_array($current, [self::STATUS_PROCESSING, self::STATUS_UNKNOWN], true)) {
+            if (!in_array($current, [self::STATUS_PROCESSING, self::STATUS_UNKNOWN, self::STATUS_FAILED], true)) {
                 // Not an upward transition from a pre-issued state: a fresh read of
                 // "issued" means a concurrent writer beat us to the moment, and
-                // "claimed"/"failed" mean the moment has already passed.
+                // "claimed" means the moment has already passed.
                 return false;
             }
             // One residual window remains: a lock-free terminal write can land
@@ -583,9 +596,10 @@ class claimable {
     /**
      * The states a given status must never overwrite.
      *
-     * Progression rank: processing/unknown (0) < issued (1) < claimed/failed (2).
-     * A write may keep or advance the rank, never lower it; the two terminal
-     * states may replace each other, since the remote is the source of truth.
+     * Progression rank: processing/unknown (0) < issued (1) < claimed (2). A write may keep
+     * or advance the rank, never lower it. A failure stands outside of it: it can follow
+     * anything but a claim, and anything can follow it. If a late answer stores one by
+     * mistake, the next check corrects that.
      *
      * @param string $status Normalised status about to be written.
      * @return string[] Statuses that outrank it.
@@ -596,9 +610,8 @@ class claimable {
             self::STATUS_UNKNOWN => 0,
             self::STATUS_ISSUED => 1,
             self::STATUS_CLAIMED => 2,
-            self::STATUS_FAILED => 2,
         ];
-        $own = $rank[$status] ?? 0;
+        $own = $status === self::STATUS_FAILED ? 1 : ($rank[$status] ?? 0);
         return array_keys(array_filter($rank, static fn(int $r): bool => $r > $own));
     }
 

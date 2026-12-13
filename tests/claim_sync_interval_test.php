@@ -73,10 +73,19 @@ final class claim_sync_interval_test extends \advanced_testcase {
         $this->assertSame(15, local_credentium_get_claim_sync_interval());
     }
 
-    public function test_hand_edited_schedule_reads_back_as_custom(): void {
+    /**
+     * A schedule that the settings page does not offer is reported as custom, not rounded.
+     *
+     * @param string $minute Minute field.
+     * @param string $hour Hour field.
+     * @param string $dayofweek Day of week field.
+     * @dataProvider custom_schedule_provider
+     */
+    public function test_hand_edited_schedule_reads_back_as_custom(string $minute, string $hour, string $dayofweek): void {
         $task = local_credentium_get_claim_sync_task();
-        $task->set_minute('7');
-        $task->set_hour('3');
+        $task->set_minute($minute);
+        $task->set_hour($hour);
+        $task->set_day_of_week($dayofweek);
         $task->set_customised(true);
         \core\task\manager::configure_scheduled_task($task);
 
@@ -84,6 +93,20 @@ final class claim_sync_interval_test extends \advanced_testcase {
             local_credentium_get_claim_sync_interval(),
             'A schedule that is not a simple interval must not be misreported as one.'
         );
+    }
+
+    /**
+     * Schedules that only Scheduled tasks can set.
+     *
+     * @return array
+     */
+    public static function custom_schedule_provider(): array {
+        return [
+            'once a day' => ['7', '3', '*'],
+            'every 20 minutes' => ['*/20', '*', '*'],
+            'every 3 hours' => ['0', '*/3', '*'],
+            'on weekdays' => ['*/15', '*', '1-5'],
+        ];
     }
 
     public function test_manual_run_locks_the_same_resource_as_cron(): void {

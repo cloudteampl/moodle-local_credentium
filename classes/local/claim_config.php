@@ -33,8 +33,8 @@ namespace local_credentium\local;
  *
  * Two shapes of configuration are supported:
  *  - global credentials in the plugin config;
- *  - per-category credentials (category mode), resolved from the course the
- *    credential was issued for and decrypted by the category resolver.
+ *  - per-category credentials (category mode), resolved from the issuance the
+ *    credential came from and decrypted by the category resolver.
  *
  * The stored URL targets the legacy issue surface (`{apiurl}/credential/issue`),
  * so it usually ends in `/api`; the claim feature calls the v2 surface
@@ -43,6 +43,12 @@ namespace local_credentium\local;
 class claim_config {
     /** @var array Per-request cache of resolved credentials, keyed by course id. */
     protected static $coursecache = [];
+
+    /** @var array Per-request cache of resolved credentials, keyed by category id. */
+    private static $categorycache = [];
+
+    /** @var bool|null Whether any category has a configuration, null when not looked up yet. */
+    private static $hascategories = null;
 
     /**
      * Whether usable credentials (endpoint and key) can be resolved globally.
@@ -82,6 +88,49 @@ class claim_config {
             // The stored global key is encrypted at rest; the accessor decrypts it.
             local_credentium_get_global_apikey()
         );
+    }
+
+    /**
+     * Credentials with which a tracked credential was requested.
+     *
+     * Only the organisation that issued a credential can answer for it, so these stay the
+     * same when the course moves to another category, is deleted, or gets a category with
+     * credentials of its own later on.
+     *
+     * @param \stdClass $row Tracking row (issuanceid, courseid).
+     * @return \stdClass|null {apiurl, apikey}, or null when nothing is configured.
+     */
+    public static function for_row(\stdClass $row): ?\stdClass {
+        global $DB;
+        $courseid = empty($row->courseid) ? null : (int) $row->courseid;
+        self::$hascategories ??= $DB->record_exists('local_credentium_category_config', []);
+        if (!self::$hascategories || empty($row->issuanceid)) {
+            return self::for_course($courseid);
+        }
+
+        $categoryid = $DB->get_field('local_credentium_issuances', 'categoryid', ['id' => $row->issuanceid]);
+        if ($categoryid === false) {
+            return self::for_course($courseid);
+        }
+        return self::for_category((int) $categoryid) ?? self::for_course($courseid);
+    }
+
+    /**
+     * Credentials of one category, whether or not it is switched on.
+     *
+     * @param int $categoryid Category id, 0 for the global credentials.
+     * @return \stdClass|null {apiurl, apikey}, or null when they are gone.
+     */
+    private static function for_category(int $categoryid): ?\stdClass {
+        global $CFG;
+        require_once($CFG->dirroot . '/local/credentium/lib.php');
+        if (!array_key_exists($categoryid, self::$categorycache)) {
+            $config = $categoryid ? local_credentium_get_category_config($categoryid) : null;
+            $own = $config ? self::build((string) $config->apiurl, (string) $config->apikey) : null;
+            // A category without its own uses the global ones; a deleted one leaves no trace.
+            self::$categorycache[$categoryid] = $own ?? ($config === false ? null : self::global_credentials());
+        }
+        return self::$categorycache[$categoryid];
     }
 
     /**
@@ -126,6 +175,8 @@ class claim_config {
      */
     public static function reset_cache(): void {
         self::$coursecache = [];
+        self::$categorycache = [];
+        self::$hascategories = null;
     }
 
     /**

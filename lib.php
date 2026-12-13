@@ -272,6 +272,8 @@ function local_credentium_save_category_config($config) {
  * Callers that issue credentials must check `enabled`: a category can be switched off. Its
  * credentials are returned all the same, because learners can still claim what they have.
  *
+ * Not cached: a task runner lives long enough to miss that a category was paused.
+ *
  * @param int $courseid The course ID
  * @return stdClass Configuration of the nearest configured category, or the global one
  */
@@ -299,18 +301,6 @@ function local_credentium_resolve_category_config($courseid) {
         return $globalconfig;
     }
 
-    // Static cache to avoid repeated queries in same request.
-    static $cache = [];
-    if (defined('PHPUNIT_TEST') && PHPUNIT_TEST) {
-        // A function-level static outlives the per-test database reset, so under
-        // PHPUnit a cached entry can describe a course id that now belongs to a
-        // different course. Tests always start from a cold cache instead.
-        $cache = [];
-    }
-    if (isset($cache[$courseid])) {
-        return $cache[$courseid];
-    }
-
     // Get course record.
     $course = $DB->get_record('course', ['id' => $courseid], 'id, category', MUST_EXIST);
 
@@ -324,7 +314,6 @@ function local_credentium_resolve_category_config($courseid) {
             'ratelimit' => null,
             'enabled' => get_config('local_credentium', 'enabled'),
         ];
-        $cache[$courseid] = $result;
         return $result;
     }
 
@@ -363,7 +352,6 @@ function local_credentium_resolve_category_config($courseid) {
                     'enabled' => $catconfig->enabled,
                 ];
             }
-            $cache[$courseid] = $catconfig;
             return $catconfig;
         }
 
@@ -390,7 +378,6 @@ function local_credentium_resolve_category_config($courseid) {
         'ratelimit' => null,
         'enabled' => get_config('local_credentium', 'enabled'),
     ];
-    $cache[$courseid] = $result;
     return $result;
 }
 
@@ -546,8 +533,8 @@ function local_credentium_claim_sync_interval_options() {
  * Read back from the task itself rather than from plugin config, so a schedule edited
  * directly under Server > Scheduled tasks is reported honestly.
  *
- * @return int|null Interval in minutes, or null when the schedule is a custom
- *                  expression that does not map onto a simple interval.
+ * @return int|null Interval in minutes, or null when the schedule is not one of those
+ *                  that the settings page offers.
  */
 function local_credentium_get_claim_sync_interval() {
     $task = local_credentium_get_claim_sync_task();
@@ -556,17 +543,22 @@ function local_credentium_get_claim_sync_interval() {
     }
     $minute = trim($task->get_minute());
     $hour = trim($task->get_hour());
+    foreach ([$task->get_day(), $task->get_month(), $task->get_day_of_week()] as $field) {
+        if (trim($field) !== '*') {
+            return null;
+        }
+    }
 
+    $interval = null;
     if ($hour === '*' && preg_match('~^\*/(\d+)$~', $minute, $matches)) {
-        return (int) $matches[1];
+        $interval = (int) $matches[1];
+    } else if ($minute === '0' && $hour === '*') {
+        $interval = (int) HOURMINS;
+    } else if ($minute === '0' && preg_match('~^\*/(\d+)$~', $hour, $matches)) {
+        $interval = ((int) $matches[1]) * HOURMINS;
     }
-    if ($minute === '0' && $hour === '*') {
-        return (int) HOURMINS;
-    }
-    if ($minute === '0' && preg_match('~^\*/(\d+)$~', $hour, $matches)) {
-        return ((int) $matches[1]) * HOURMINS;
-    }
-    return null;
+    // One that is not offered would be replaced by the first option when the form is saved.
+    return in_array($interval, array_keys(local_credentium_claim_sync_interval_options()), true) ? $interval : null;
 }
 
 /**

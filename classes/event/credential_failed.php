@@ -53,7 +53,7 @@ class credential_failed extends \core\event\base {
      */
     public function get_description() {
         $error = isset($this->other['error']) ? ": {$this->other['error']}" : '';
-        return "Failed to issue credential for user with id '$this->userid' " .
+        return "Failed to issue credential for user with id '$this->relateduserid' " .
                "for course with id '$this->courseid'{$error}";
     }
 

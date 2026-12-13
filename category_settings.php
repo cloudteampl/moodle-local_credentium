@@ -26,8 +26,9 @@ require_once(__DIR__ . '/../../config.php');
 require_once($CFG->libdir . '/formslib.php');
 require_once(__DIR__ . '/lib.php');
 
+use local_credentium\local\settings;
+
 $categoryid = required_param('id', PARAM_INT);
-$action = optional_param('action', '', PARAM_ALPHA);
 
 $category = $DB->get_record('course_categories', ['id' => $categoryid], '*', MUST_EXIST);
 $context = context_coursecat::instance($category->id);
@@ -38,7 +39,7 @@ require_capability('local/credentium:managecategory', $context);
 $PAGE->set_url('/local/credentium/category_settings.php', ['id' => $categoryid]);
 $PAGE->set_context($context);
 $PAGE->set_title(get_string('categorysettings', 'local_credentium'));
-$PAGE->set_heading($category->name);
+$PAGE->set_heading(format_string($category->name, true, ['context' => $context]));
 $PAGE->set_pagelayout('admin');
 $PAGE->navbar->add(get_string('categorysettings', 'local_credentium'));
 
@@ -176,7 +177,7 @@ class local_credentium_category_settings_form extends moodleform {
         $mform->hideIf('paused', 'enabled', 'notchecked');
 
         $mform->addElement('text', 'ratelimit', get_string('ratelimit', 'local_credentium'), ['size' => 10]);
-        $mform->setType('ratelimit', PARAM_INT);
+        $mform->setType('ratelimit', PARAM_RAW_TRIMMED);
         $mform->addHelpButton('ratelimit', 'ratelimit', 'local_credentium');
         $mform->hideIf('ratelimit', 'enabled', 'notchecked');
 
@@ -209,10 +210,6 @@ class local_credentium_category_settings_form extends moodleform {
         $mform->hideIf('testconnection', 'enabled', 'notchecked');
         $mform->hideIf('testconnection', 'credentialsource', 'eq', 'global');
 
-        // Hidden elements.
-        $mform->addElement('hidden', 'categoryid', $categoryid);
-        $mform->setType('categoryid', PARAM_INT);
-
         // Action buttons.
         $this->add_action_buttons();
     }
@@ -238,18 +235,21 @@ class local_credentium_category_settings_form extends moodleform {
                 }
 
                 // Validate API Key: required only while no key is stored for
-                // this category yet — the field is write-only and an empty
-                // submission keeps the saved key.
+                // this category and server yet — the field is write-only and an
+                // empty submission keeps the saved key.
                 if (empty($data['apikey'])) {
                     $saved = local_credentium_get_category_config($this->_customdata['categoryid']);
                     if (empty($saved->apikey)) {
                         $errors['apikey'] = get_string('required');
+                    } else if (settings::key_needed_again((string) $saved->apiurl, (string) $data['apiurl'])) {
+                        $errors['apikey'] = get_string('error:keyneededagain', 'local_credentium');
                     }
                 }
             }
 
             // Validate rate limit if provided.
-            if (!empty($data['ratelimit']) && $data['ratelimit'] < 1) {
+            $ratelimit = $data['ratelimit'] ?? '';
+            if ($ratelimit !== '' && (!ctype_digit($ratelimit) || (int) $ratelimit < 1)) {
                 $errors['ratelimit'] = get_string('error:invalidratelimit', 'local_credentium');
             }
         }
@@ -291,39 +291,7 @@ if ($mform->is_cancelled()) {
 } else if ($data = $mform->get_data()) {
     local_credentium_log('Form data received for category', ['categoryid' => $categoryid]);
 
-    // Prepare config object.
-    $config = new stdClass();
-    $config->categoryid = $data->categoryid ?? $categoryid;
-    $config->enabled = !empty($data->enabled) ? 1 : 0;
-
-    // Only save custom credentials if custom source is selected.
-    if (!empty($data->credentialsource) && $data->credentialsource === 'custom') {
-        $config->apiurl = !empty($data->apiurl) ? trim($data->apiurl) : null;
-        if (!empty($data->apikey)) {
-            $config->apikey = $data->apikey;
-        } else {
-            // Write-only field: an empty submission keeps the saved key. The
-            // getter returns it decrypted; the save function re-encrypts it.
-            $existing = local_credentium_get_category_config($categoryid);
-            $config->apikey = !empty($existing->apikey) ? $existing->apikey : null;
-        }
-    } else {
-        // Clear custom credentials when using global.
-        $config->apiurl = null;
-        $config->apikey = null;
-    }
-
-    $config->paused = !empty($data->paused) ? 1 : 0;
-    $config->ratelimit = !empty($data->ratelimit) ? (int)$data->ratelimit : null;
-
-    // Save config (encryption happens in save function).
-    $success = local_credentium_save_category_config($config);
-
-    local_credentium_log('Category config saved', [
-        'categoryid' => $categoryid,
-        'success' => $success,
-        'enabled' => $config->enabled,
-    ]);
+    settings::save_category($categoryid, $data);
 
     // Redirect back to the same settings page with success message.
     redirect(

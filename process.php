@@ -24,9 +24,10 @@
 
 require_once(__DIR__ . '/../../config.php');
 require_once($CFG->libdir . '/adminlib.php');
+require_once(__DIR__ . '/lib.php');
 
 require_login();
-require_capability('moodle/site:config', context_system::instance());
+require_capability('local/credentium:manage', context_system::instance());
 require_sesskey();
 
 $PAGE->set_context(context_system::instance());
@@ -36,6 +37,12 @@ $PAGE->set_heading(get_string('processcredentials', 'local_credentium'));
 
 echo $OUTPUT->header();
 echo $OUTPUT->heading(get_string('processingcredentials', 'local_credentium'), 3);
+
+if (!local_credentium_is_enabled()) {
+    echo $OUTPUT->notification(get_string('error:notenabled', 'local_credentium'), 'notifyproblem');
+    echo $OUTPUT->footer();
+    die();
+}
 
 // Get all pending and retrying credentials.
 $pendingissuances = $DB->get_records_select(
@@ -60,7 +67,9 @@ if (empty($pendingissuances)) {
         $course = $DB->get_record('course', ['id' => $issuance->courseid]);
 
         echo html_writer::start_div('alert alert-info');
-        echo "Queuing credential for " . fullname($user) . " in course " . $course->fullname . "... ";
+        $username = $user ? s(fullname($user)) : get_string('deleteduser', 'bulkusers');
+        $coursename = $course ? format_string($course->fullname) : get_string('coursedeleted', '', $issuance->courseid);
+        echo "Queuing credential for $username in course $coursename... ";
 
         // Show previous error if retrying.
         if ($issuance->status === 'retrying' && !empty($issuance->errormessage)) {

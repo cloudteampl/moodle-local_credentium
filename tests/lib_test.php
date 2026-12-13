@@ -279,4 +279,35 @@ final class lib_test extends \advanced_testcase {
             'on above, off below' => [[1, 0], false],
         ];
     }
+
+    public function test_a_deleted_category_does_not_leave_its_key_behind(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $unused = $this->getDataGenerator()->create_category();
+        $used = $this->getDataGenerator()->create_category();
+        foreach ([$unused, $used] as $category) {
+            local_credentium_save_category_config((object) [
+                'categoryid' => $category->id,
+                'enabled' => 1,
+                'apiurl' => 'https://tenant.example.com/api',
+                'apikey' => 'tenant.key',
+            ]);
+        }
+        $DB->insert_record('local_credentium_issuances', (object) [
+            'userid' => 2,
+            'courseid' => 1,
+            'categoryid' => $used->id,
+            'templateid' => 'tmpl-1',
+            'status' => 'issued',
+            'timecreated' => time(),
+            'timemodified' => time(),
+        ]);
+
+        $unused->delete_full(false);
+        $used->delete_full(false);
+
+        $this->assertFalse(local_credentium_get_category_config($unused->id));
+        // Learners can still claim what was issued with this one.
+        $this->assertSame('tenant.key', local_credentium_get_category_config($used->id)->apikey);
+    }
 }

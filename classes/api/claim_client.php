@@ -146,11 +146,11 @@ class claim_client {
     /**
      * Build a client for credentials issued in a given course (honours category mode).
      *
-     * @param int|null $courseid Course id, or null for the site-wide credentials.
+     * @param \stdClass $row Tracking row.
      * @return self
      */
-    public static function for_course(?int $courseid = null): self {
-        $config = claim_config::for_course($courseid);
+    public static function for_row(\stdClass $row): self {
+        $config = claim_config::for_row($row);
         return new self($config->apiurl ?? null, $config->apikey ?? null);
     }
 

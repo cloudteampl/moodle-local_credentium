@@ -43,8 +43,9 @@ class notifier {
      * @return bool True when a message was handed to the Message API.
      */
     public static function credential_ready(\stdClass $row): bool {
-        global $DB;
+        global $DB, $SESSION;
 
+        $language = $SESSION->forcelang ?? '';
         // The whole body is guarded: a notification is best-effort (the banner and the
         // user-menu entry surface the credential regardless), and must never abort a
         // cron sync mid-batch. Any failure is logged so it leaves a trail.
@@ -54,18 +55,23 @@ class notifier {
                 return false;
             }
 
+            force_current_language($user->lang);
             $coursename = '';
+            $coursenamehtml = '';
             if (!empty($row->courseid)) {
                 $fetched = $DB->get_field('course', 'fullname', ['id' => $row->courseid]);
                 if ($fetched !== false) {
                     // Explicit system context so formatting never depends on $PAGE state.
-                    $coursename = format_string($fetched, true, ['context' => \context_system::instance()]);
+                    $context = \context_system::instance();
+                    // Twice: the plain-text body must not carry HTML entities.
+                    $coursename = format_string($fetched, true, ['context' => $context, 'escape' => false]);
+                    $coursenamehtml = format_string($fetched, true, ['context' => $context]);
                 }
             }
 
             $url = new \moodle_url('/local/credentium/mycredentials.php');
-            $body = ($coursename !== '')
-                ? get_string('message_ready_body_course', 'local_credentium', (object) ['course' => $coursename])
+            $body = static fn(string $course): string => ($course !== '')
+                ? get_string('message_ready_body_course', 'local_credentium', (object) ['course' => $course])
                 : get_string('message_ready_body', 'local_credentium');
             $linktext = get_string('message_ready_linktext', 'local_credentium');
 
@@ -80,9 +86,9 @@ class notifier {
             // A learner should be able to act straight from the message: the HTML body
             // carries a real link (the popup renders HTML), and the plain-text body
             // spells the URL out for text-only email clients.
-            $message->fullmessage = $body . "\n\n" . $linktext . ': ' . $url->out(false);
+            $message->fullmessage = $body($coursename) . "\n\n" . $linktext . ': ' . $url->out(false);
             $message->fullmessageformat = FORMAT_PLAIN;
-            $message->fullmessagehtml = \html_writer::tag('p', $body)
+            $message->fullmessagehtml = \html_writer::tag('p', $body($coursenamehtml))
                 . \html_writer::tag('p', \html_writer::link($url, $linktext));
             $message->smallmessage = get_string('message_ready_small', 'local_credentium');
             $message->contexturl = $url->out(false);
@@ -96,6 +102,8 @@ class notifier {
                 'error' => $e->getMessage(),
             ]);
             return false;
+        } finally {
+            force_current_language($language);
         }
     }
 }

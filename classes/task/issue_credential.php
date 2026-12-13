@@ -40,46 +40,46 @@ class issue_credential extends \core\task\adhoc_task {
     /** @var int Seconds tolerance for freshness check. */
     private const FRESHNESS_TOLERANCE = 60;
 
+    /** @var int Requests that may fail before the issuance does. */
+    private const MAX_API_FAILURES = 3;
+
     /** @var int Seconds after which a lock left behind by a killed process expires. */
     private const LOCK_LIFETIME = 900;
 
     /**
      * Issuances that have a task waiting (or running).
      *
-     * @return int[] Issuance id => id of its task record.
+     * @return int[] Issuance id => id of its oldest task record.
      */
     public static function queued(): array {
-        global $DB;
-        $queued = [];
-        $tasks = $DB->get_recordset('task_adhoc', ['classname' => '\\' . self::class], 'id DESC', 'id, customdata');
-        foreach ($tasks as $task) {
-            $data = json_decode((string) $task->customdata);
-            if (!empty($data->issuanceid)) {
-                $queued[(int) $data->issuanceid] = (int) $task->id;
-            }
-        }
-        $tasks->close();
-        return $queued;
+        return self::find_tasks('1 = 1', []);
     }
 
     /**
-     * Have an issuance processed, by the task it already has or by a new one.
-     *
-     * Not for use from inside the task: Moodle deletes the row of a running task when it
-     * ends, and with it anything that was rescheduled into that row.
+     * Have an issuance processed, by a task that already waits for it or by a new one.
      *
      * @param int $issuanceid Issuance to process.
      * @param int $delay Seconds to wait before that.
+     * @param int $failures Requests that have failed so far.
+     * @param int $running Id of the task that calls this, 0 for none. Moodle deletes its record
+     *                     when it ends, so nothing may be rescheduled into that one.
      * @return void
      */
-    public static function queue(int $issuanceid, int $delay = 0): void {
+    public static function queue(int $issuanceid, int $delay = 0, int $failures = 0, int $running = 0): void {
         global $DB;
-        $existing = self::queued()[$issuanceid] ?? null;
-        if ($existing !== null) {
-            $DB->set_field('task_adhoc', 'nextruntime', time() + $delay, ['id' => $existing]);
+        $existing = self::find_tasks(
+            'id <> :running AND ' . $DB->sql_like('customdata', ':data'),
+            ['running' => $running, 'data' => '%"issuanceid":%' . $issuanceid . '%']
+        );
+        if (isset($existing[$issuanceid])) {
+            $DB->update_record('task_adhoc', (object) [
+                'id' => $existing[$issuanceid],
+                'nextruntime' => time() + $delay,
+                'customdata' => json_encode(self::task_data($issuanceid, $failures)),
+            ]);
             return;
         }
-        self::insert_task($issuanceid, $delay);
+        self::insert_task($issuanceid, $delay, $failures);
     }
 
     /**
@@ -87,14 +87,116 @@ class issue_credential extends \core\task\adhoc_task {
      *
      * @param int $issuanceid Issuance to process.
      * @param int $delay Seconds to wait before that.
+     * @param int $failures Requests that have failed so far.
      * @return void
      */
-    public static function insert_task(int $issuanceid, int $delay): void {
+    public static function insert_task(int $issuanceid, int $delay, int $failures = 0): void {
         $task = new self();
         $task->set_component('local_credentium');
-        $task->set_custom_data(['issuanceid' => $issuanceid]);
+        $task->set_custom_data(self::task_data($issuanceid, $failures));
         $task->set_next_run_time(time() + $delay);
         \core\task\manager::queue_adhoc_task($task);
+    }
+
+    /**
+     * Custom data of a task.
+     *
+     * @param int $issuanceid Issuance to process.
+     * @param int $failures Requests that have failed so far.
+     * @return array
+     */
+    private static function task_data(int $issuanceid, int $failures): array {
+        return ['issuanceid' => $issuanceid, 'failures' => $failures];
+    }
+
+    /**
+     * Task records of this class, by issuance.
+     *
+     * @param string $select Further condition.
+     * @param array $params Its parameters.
+     * @return int[] Issuance id => id of its oldest task record.
+     */
+    private static function find_tasks(string $select, array $params): array {
+        global $DB;
+        $found = [];
+        $tasks = $DB->get_recordset_select(
+            'task_adhoc',
+            "classname = :classname AND $select",
+            $params + ['classname' => '\\' . self::class],
+            'id DESC',
+            'id, customdata'
+        );
+        foreach ($tasks as $task) {
+            $data = json_decode((string) $task->customdata);
+            if (!empty($data->issuanceid)) {
+                $found[(int) $data->issuanceid] = (int) $task->id;
+            }
+        }
+        $tasks->close();
+        return $found;
+    }
+
+    /**
+     * Send an issuance to Credentium again, as an administrator asked.
+     *
+     * It starts over with the template that the course uses now: the old one may be the
+     * reason why it failed.
+     *
+     * @param int $issuanceid Issuance to send.
+     * @param bool $queue Whether to queue its task; not when the caller runs it at once.
+     * @return bool False when that is not possible (any more).
+     */
+    public static function resend(int $issuanceid, bool $queue = true): bool {
+        global $DB;
+        $lock = self::lock($issuanceid, 5);
+        if (!$lock) {
+            return false;
+        }
+        try {
+            $issuance = $DB->get_record('local_credentium_issuances', ['id' => $issuanceid]);
+            if (!$issuance || !approval::may_resend($issuance)) {
+                return false;
+            }
+            approval::close($issuance);
+            $template = $DB->get_field('local_credentium_course_config', 'templateid', ['courseid' => $issuance->courseid]);
+            $DB->update_record('local_credentium_issuances', (object) [
+                'id' => $issuance->id,
+                'status' => 'pending',
+                'templateid' => $template ?: $issuance->templateid,
+                'attempts' => 0,
+                'errorcode' => null,
+                'errormessage' => null,
+                'timemodified' => time(),
+            ]);
+        } finally {
+            $lock->release();
+        }
+        if ($queue) {
+            self::queue($issuanceid);
+        }
+        return true;
+    }
+
+    /**
+     * Lock an issuance against other processes.
+     *
+     * @param int $issuanceid Issuance to lock.
+     * @param int $timeout Seconds to wait for it.
+     * @return \core\lock\lock|bool The lock, or false.
+     */
+    private static function lock(int $issuanceid, int $timeout) {
+        $factory = \core\lock\lock_config::get_lock_factory('local_credentium');
+        return $factory->get_lock('issuance_' . $issuanceid, $timeout, self::LOCK_LIFETIME);
+    }
+
+    /**
+     * API client for the credentials that the course uses.
+     *
+     * @param \stdClass $courseconfig Resolved course configuration.
+     * @return \local_credentium\api\client
+     */
+    protected function create_client(\stdClass $courseconfig): \local_credentium\api\client {
+        return new \local_credentium\api\client($courseconfig->apiurl, $courseconfig->apikey, $courseconfig->categoryid);
     }
 
     /**
@@ -105,8 +207,7 @@ class issue_credential extends \core\task\adhoc_task {
      */
     public function execute() {
         $issuanceid = (int) ($this->get_custom_data()->issuanceid ?? 0);
-        $factory = \core\lock\lock_config::get_lock_factory('local_credentium');
-        $lock = $factory->get_lock('issuance_' . $issuanceid, 0, self::LOCK_LIFETIME);
+        $lock = self::lock($issuanceid, 0);
         if (!$lock) {
             mtrace("Issuance {$issuanceid} is already being processed.");
             return;
@@ -132,6 +233,12 @@ class issue_credential extends \core\task\adhoc_task {
         require_once($CFG->libdir . '/completionlib.php');
 
         mtrace('Credentium: Starting issue_credential task execution');
+
+        if (!local_credentium_is_enabled()) {
+            // It keeps its status; process_pending_credentials gives it a new task later on.
+            mtrace('Credentium is switched off; nothing is sent.');
+            return;
+        }
 
         $data = $this->get_custom_data();
         if (empty($data->issuanceid)) {
@@ -302,6 +409,10 @@ class issue_credential extends \core\task\adhoc_task {
             }
         }
 
+        // The course may have moved since it was completed. Recorded, because the rate limit
+        // counts by it and only these credentials can ask about the request later.
+        $issuance->categoryid = $courseconfig->categoryid;
+
         // Increment attempt counter.
         $issuance->attempts++;
         $issuance->timemodified = time();
@@ -310,11 +421,7 @@ class issue_credential extends \core\task\adhoc_task {
         try {
             // Initialize API client with category-specific credentials.
             mtrace("Initializing API client...");
-            $client = new \local_credentium\api\client(
-                $courseconfig->apiurl ?? null,
-                $courseconfig->apikey ?? null,
-                $courseconfig->categoryid ?? null
-            );
+            $client = $this->create_client($courseconfig);
             mtrace("API client initialized successfully.");
 
             // Prepare additional data.
@@ -343,6 +450,7 @@ class issue_credential extends \core\task\adhoc_task {
             mtrace("Calling API to issue credential with template ID: {$issuance->templateid}");
             $response = $client->issue_credential($issuance->templateid, $user, $course, $additionaldata);
         } catch (\Exception $e) {
+            $unanswered = ($e->errorcode ?? '') === 'error:noanswer';
             $errorcode = 'API_ERROR';
             $errormessage = $e->getMessage();
 
@@ -352,42 +460,22 @@ class issue_credential extends \core\task\adhoc_task {
             mtrace("Error Message: {$errormessage}");
             mtrace("Error Code: {$errorcode}");
 
-            // For moodle_exception, access debuginfo as public property.
-            if ($e instanceof \moodle_exception) {
-                if (!empty($e->debuginfo)) {
-                    mtrace("Debug Info:");
-                    mtrace($e->debuginfo);
-                }
-                if (!empty($e->a)) {
-                    mtrace("Additional Info (a): " . (is_string($e->a) ? $e->a : json_encode($e->a)));
-                }
-            }
-
-            // Show previous exception if exists - THIS IS WHERE THE ACTUAL API ERROR IS!
-            $prev = $e->getPrevious();
-            if ($prev) {
-                mtrace("--- Previous Exception (ACTUAL API ERROR) ---");
-                mtrace("Type: " . get_class($prev));
-                mtrace("Message: " . $prev->getMessage());
-                if ($prev instanceof \moodle_exception) {
-                    mtrace("Error Code: " . $prev->errorcode);
-                    if (!empty($prev->debuginfo)) {
-                        mtrace("=== API DEBUG INFO ===");
-                        mtrace($prev->debuginfo);
-                        mtrace("======================");
-                    }
-                    if (!empty($prev->a)) {
-                        mtrace("Additional Info (a): " . (is_string($prev->a) ? $prev->a : json_encode($prev->a)));
-                    }
-                }
-            } else {
-                mtrace("No previous exception found");
+            // What was called and what it answered.
+            if (!empty($e->debuginfo)) {
+                mtrace($e->debuginfo);
             }
 
             mtrace("==================================================");
 
-            // Check if we should retry.
-            if ($issuance->attempts < 3) {
+            if ($unanswered) {
+                $this->mark_failed($issuance, approval::ERROR_UNANSWERED, $errormessage, $user, $course);
+                return;
+            }
+
+            // Check if we should retry. Counted apart from $issuance->attempts, which waiting
+            // for the grade uses up as well.
+            $failures = (int) ($this->get_custom_data()->failures ?? 0) + 1;
+            if ($failures < self::MAX_API_FAILURES) {
                 // Update status to retrying.
                 $issuance->status = 'retrying';
                 $issuance->errorcode = $errorcode;
@@ -395,8 +483,8 @@ class issue_credential extends \core\task\adhoc_task {
                 $DB->update_record('local_credentium_issuances', $issuance);
 
                 // Schedule retry with exponential backoff.
-                $delay = min(300 * pow(2, $issuance->attempts - 1), 3600); // Max 1 hour.
-                self::insert_task((int) $issuance->id, $delay);
+                $delay = 5 * MINSECS * pow(2, $failures - 1);
+                self::queue((int) $issuance->id, $delay, $failures, (int) $this->get_id());
 
                 mtrace("Scheduled retry for issuance {$issuance->id} in {$delay} seconds.");
             } else {
@@ -480,9 +568,11 @@ class issue_credential extends \core\task\adhoc_task {
         $DB->update_record('local_credentium_issuances', $issuance);
 
         // Trigger event.
-        $context = \context_course::instance($issuance->courseid);
-        $event = \local_credentium\event\credential_failed::create_from_issuance($issuance, $context, $errormessage);
-        $event->trigger();
+        $context = \context_course::instance($issuance->courseid, IGNORE_MISSING);
+        if ($context) {
+            $event = \local_credentium\event\credential_failed::create_from_issuance($issuance, $context, $errormessage);
+            $event->trigger();
+        }
 
         // Send notification after the event is triggered and state is persisted.
         if ($user && $course) {
@@ -499,30 +589,34 @@ class issue_credential extends \core\task\adhoc_task {
      */
     protected function send_notification($user, $course, string $stringkey) {
         $context = \context_course::instance($course->id);
+        $language = force_current_language($user->lang);
+        try {
+            // The course name goes into both a plain-text and an HTML rendering of the same string,
+            // so it has to be formatted twice: unescaped for the plain part, escaped for the HTML part.
+            $coursenameplain = format_string($course->fullname, true, ['context' => $context, 'escape' => false]);
+            $coursenamehtml = format_string($course->fullname, true, ['context' => $context]);
 
-        // The course name goes into both a plain-text and an HTML rendering of the same string,
-        // so it has to be formatted twice: unescaped for the plain part, escaped for the HTML part.
-        $coursenameplain = format_string($course->fullname, true, ['context' => $context, 'escape' => false]);
-        $coursenamehtml = format_string($course->fullname, true, ['context' => $context]);
+            $subject = get_string($stringkey . '_subject', 'local_credentium');
+            $body = get_string($stringkey, 'local_credentium', $coursenameplain);
 
-        $subject = get_string($stringkey . '_subject', 'local_credentium');
-        $body = get_string($stringkey, 'local_credentium', $coursenameplain);
+            $message = new \core\message\message();
+            $message->component = 'local_credentium';
+            $message->name = 'credentialissuance';
+            $message->userfrom = \core_user::get_noreply_user();
+            $message->userto = $user;
+            // The subject is what Moodle shows as the headline in the notification list,
+            // so it must describe the event, not the plugin.
+            $message->subject = $subject;
+            $message->fullmessage = $body;
+            $message->fullmessageformat = FORMAT_PLAIN;
+            $message->fullmessagehtml = nl2br(get_string($stringkey, 'local_credentium', $coursenamehtml));
+            $message->smallmessage = $subject;
+            $message->notification = 1;
 
-        $message = new \core\message\message();
-        $message->component = 'local_credentium';
-        $message->name = 'credentialissuance';
-        $message->userfrom = \core_user::get_noreply_user();
-        $message->userto = $user;
-        // The subject is what Moodle shows as the headline in the notification list,
-        // so it must describe the event, not the plugin.
-        $message->subject = $subject;
-        $message->fullmessage = $body;
-        $message->fullmessageformat = FORMAT_PLAIN;
-        $message->fullmessagehtml = nl2br(get_string($stringkey, 'local_credentium', $coursenamehtml));
-        $message->smallmessage = $subject;
-        $message->notification = 1;
-
-        message_send($message);
+            message_send($message);
+        } finally {
+            force_current_language($language);
+        }
     }
 
     /**
@@ -564,7 +658,10 @@ class issue_credential extends \core\task\adhoc_task {
     }
 
     /**
-     * Force grade recalculation - only on first execution or when course needs it.
+     * Force grade recalculation - only on first execution or when the course needs it.
+     *
+     * Moodle refuses to recalculate one learner while the whole course is due, so in that
+     * case everybody's grades are recalculated.
      *
      * @param int $courseid Course ID
      * @param int $userid User ID
@@ -575,8 +672,13 @@ class issue_credential extends \core\task\adhoc_task {
         global $CFG;
         require_once($CFG->libdir . '/gradelib.php');
 
-        // Only regrade on first execution, or if course explicitly needs it.
-        if ($executionnum > 1 && !grade_needs_regrade_final_grades($courseid)) {
+        if (grade_needs_regrade_final_grades($courseid)) {
+            grade_regrade_final_grades($courseid);
+            mtrace("Recalculated the grades of the course (execution {$executionnum})");
+            return true;
+        }
+
+        if ($executionnum > 1) {
             mtrace("Skipping regrade - not needed (execution {$executionnum})");
             return false;
         }
@@ -596,12 +698,13 @@ class issue_credential extends \core\task\adhoc_task {
      * Freshness is determined by:
      * 1. If no grade item exists → fail immediately (NO_GRADE_ITEM)
      * 2. If no grade exists → not fresh (NO_GRADE)
-     * 3. If timemodified >= (timecompleted - tolerance) → fresh (grade updated around completion)
-     * 4. If gradebook is settled (no needsupdate) AND we've retried at least once → fresh
+     * 3. If the gradebook is due for recalculation → not fresh, whatever the timestamps say
+     * 4. If timemodified >= (timecompleted - tolerance) → fresh (grade updated around completion)
+     * 5. If we've retried at least once → fresh
      *    (handles cron-delayed completion where grade was finalized before completion event)
-     * 5. Otherwise → not fresh, needs retry
+     * 6. Otherwise → not fresh, needs retry
      *
-     * The "at least one retry" requirement for case 4 prevents accepting stale grades
+     * The "at least one retry" requirement for case 5 prevents accepting stale grades
      * on the very first execution, giving aggregation a chance to run.
      *
      * @param int $userid User ID
@@ -656,7 +759,7 @@ class issue_credential extends \core\task\adhoc_task {
         $timemodifiedfresh = ($graderecord->timemodified >= $thresholdtime);
 
         // Case 2: timemodified is within tolerance of completion.
-        if ($timemodifiedfresh) {
+        if ($timemodifiedfresh && !$needsupdate) {
             return [
                 'fresh' => true,
                 'grade' => $graderecord->finalgrade,
@@ -728,7 +831,8 @@ class issue_credential extends \core\task\adhoc_task {
         $issuance->timemodified = time();
         $DB->update_record('local_credentium_issuances', $issuance);
 
-        self::insert_task((int) $issuance->id, $delay);
+        $failures = (int) ($this->get_custom_data()->failures ?? 0);
+        self::queue((int) $issuance->id, $delay, $failures, (int) $this->get_id());
 
         mtrace("Scheduled retry for issuance {$issuance->id} in {$delay}s (reason: {$reason}, attempts: {$issuance->attempts})");
     }

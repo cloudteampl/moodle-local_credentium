@@ -40,13 +40,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When Credentium® refuses a request, the report shows its reason instead of only
   the HTTP code.
 
+- **Pausing a category holds credentials back instead of losing them.** Completions
+  during a pause used to be ignored for good; they are now sent after it.
+- **Switching a category off really stops its courses.** They used to fall back to
+  the parent category or to the global API credentials (#1). Learners can still claim
+  what they already have.
+- **Retry** sends the template that the course uses now, so a wrong template can be
+  corrected.
+- When Credentium® gives no readable answer, the plugin no longer sends the request
+  again by itself, because the credential may exist already. The report asks to check
+  that in Credentium® before it is sent again.
+- `local/credentium:manage` now opens the global settings, *Process pending* and
+  *Check status now*. Before, only site administrators could use them, whatever the
+  role said. Managers can open both reports from the administration menu.
+- The "Use category API credentials" box is gone from the course settings. It had no
+  effect.
+- `process_single.php` was removed; the debug page of an issuance does the same.
+
 ### Fixed
-- An error after Credentium® had accepted a request (for example while notifying
-  the learner) could send the request a second time.
+
+Issuing:
+- **One completion could lead to two credentials** when two cron processes worked on
+  it at the same time. Each credential is now locked while it is being sent.
+- **A credential could stay "Retrying" for ever** when the grade was not ready at the
+  second attempt. Records that are already stuck are picked up again, if they are less
+  than 7 days old.
+- **An outdated grade could be sent** when the gradebook was waiting to be
+  recalculated.
+- Waiting for a grade no longer uses up the attempts meant for API errors.
+- Nothing is sent any more while the plugin is switched off; the credentials wait.
+- A pause, a new API key or any other change reaches running cron processes at once.
+- The hourly rate limit also counts credentials from before category mode.
+- An error after Credentium® had accepted a request (for example while notifying the
+  learner) could send the request a second time.
+- A deleted course no longer makes the task fail again and again.
+
+Claiming:
+- Claim status and claim links use the credentials that the credential was requested
+  with, also after the course was moved or deleted or category mode was switched on.
+- A credential that Credentium® could create only at a later attempt now reaches the
+  learner. The report says when Credentium® could not create one.
+- Learners get messages in their own language, and `&` in a course name is readable.
+
+Settings and reports:
+- **Switching the plugin, a category or a course off no longer erases its other
+  settings**, such as the API key or the template.
+- *Refresh templates* really asks Credentium®, and no longer hides templates.
+- Course settings say when the templates cannot be loaded, and keep the one in use.
+  API errors are no longer printed above the page.
+- A status check schedule set by hand is no longer replaced when the settings are saved.
+- *Test connection* for a category shows only that category's own credentials, and
+  leaves the stored templates of other categories alone.
+- The report can be sorted in descending order on MySQL and MariaDB, and shows
+  credentials of deleted courses.
+- The credential details page (`view.php`) no longer fails on graded credentials.
+- `cli/create_role.php` also grants `moodle/course:view`, without which the role could
+  not open the settings. It no longer makes the role inherit a teacher's capabilities.
+- The privacy declaration lists everything that is stored, and the export names the
+  right template.
 
 ### Security
-- Error messages stored with an issuance are escaped on the debug and processing
-  pages.
+- **The category and course settings pages could be made to change another category or
+  course** than the one whose permissions were checked.
+- A saved API key is never sent to another server: changing the address to another
+  server requires entering the key again.
+- The global API key is no longer sent to the address of a category that has no key of
+  its own.
+- The API key of a deleted category is removed, unless credentials issued with it can
+  still be claimed.
+- Template titles, course names and API error messages are escaped on all pages.
+- The build workflows use pinned, current versions of their actions.
 
 ### Upgrade notes
 - Adds `approvalstate` and `approvalexpires` to `local_credentium_claims` and
@@ -54,6 +117,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Upgrade to this version **before** approval is switched on for an organisation
   that issues through Moodle. Earlier versions report a credential as issued while
   it is still waiting, and never learn that it was rejected.
+- **Look at the report after the upgrade**, filtered by *Retrying*: records older than
+  7 days are not sent by themselves. Use **Retry** for those that are still needed.
+- If courses in a switched-off category should go on issuing, switch that category on
+  and choose the global or its own credentials.
 
 ## [3.2.1] - 2026-11-04
 

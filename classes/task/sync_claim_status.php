@@ -369,7 +369,7 @@ class sync_claim_status extends \core\task\scheduled_task {
             // key is still needed, so return a stable placeholder.
             return (object) ['apiurl' => 'injected', 'apikey' => 'injected'];
         }
-        return claim_config::for_course(isset($row->courseid) ? (int) $row->courseid : null);
+        return claim_config::for_row($row);
     }
 
     /**

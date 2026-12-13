@@ -74,6 +74,25 @@ final class notify_test extends \advanced_testcase {
         $this->assertStringContainsString('Astrophysics 101', $messages[0]->fullmessage);
     }
 
+    public function test_the_notification_suits_its_reader(): void {
+        $this->install_polish();
+        $user = $this->getDataGenerator()->create_user(['lang' => 'pl']);
+        $course = $this->getDataGenerator()->create_course(['fullname' => 'R&D training']);
+        claimable::record_candidate($user->id, 'key-1', null, (int) $course->id);
+        $language = current_language();
+        $sink = $this->redirectMessages();
+
+        $this->assertTrue(notifier::credential_ready($this->row($user->id, 'key-1')));
+
+        $message = $sink->get_messages()[0];
+        $polish = get_string_manager()->get_string('message_ready_subject', 'local_credentium', null, 'pl');
+        $this->assertNotSame(get_string('message_ready_subject', 'local_credentium'), $polish);
+        $this->assertSame($polish, $message->subject);
+        $this->assertStringContainsString('R&D training', $message->fullmessage);
+        $this->assertStringContainsString('R&amp;D training', $message->fullmessagehtml);
+        $this->assertSame($language, current_language());
+    }
+
     public function test_notification_body_links_to_my_credentials(): void {
         $user = $this->getDataGenerator()->create_user();
         claimable::record_candidate($user->id, 'key-1', null, null);
@@ -239,5 +258,17 @@ final class notify_test extends \advanced_testcase {
     private function row(int $userid, string $key): \stdClass {
         global $DB;
         return $DB->get_record(claimable::TABLE, ['userid' => $userid, 'credentialkey' => $key], '*', MUST_EXIST);
+    }
+
+    /**
+     * Install Polish, for which the plugin has its own translation.
+     *
+     * @return void
+     */
+    private function install_polish(): void {
+        global $CFG;
+        $folder = make_writable_directory($CFG->langotherroot . '/pl');
+        file_put_contents($folder . '/langconfig.php', '<?php $string["thislanguage"] = "Polski";');
+        get_string_manager(true)->reset_caches();
     }
 }

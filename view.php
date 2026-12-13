@@ -23,86 +23,77 @@
  */
 
 require_once(__DIR__ . '/../../config.php');
+require_once($CFG->libdir . '/gradelib.php');
 require_once(__DIR__ . '/lib.php');
 
 $id = required_param('id', PARAM_INT);
 
 require_login();
 
-// Get issuance record.
 $issuance = $DB->get_record('local_credentium_issuances', ['id' => $id], '*', MUST_EXIST);
 
-// Check permissions.
-$context = context_course::instance($issuance->courseid);
+// Learners see their own; everybody else needs access to the reports.
+$mayreport = has_capability('local/credentium:viewreports', context_system::instance());
 if ($issuance->userid != $USER->id) {
     require_capability('local/credentium:viewreports', context_system::instance());
+} else if (!$mayreport) {
+    require_capability('local/credentium:viewowncredentials', context_user::instance($USER->id));
 }
 
+// The course may be gone; its credentials are not.
+$context = context_course::instance($issuance->courseid, IGNORE_MISSING) ?: context_system::instance();
 $PAGE->set_context($context);
 $PAGE->set_url('/local/credentium/view.php', ['id' => $id]);
 $PAGE->set_title(get_string('viewcredential', 'local_credentium'));
 $PAGE->set_heading(get_string('viewcredential', 'local_credentium'));
 
-// Get additional data.
 $user = $DB->get_record('user', ['id' => $issuance->userid], '*', MUST_EXIST);
-$course = $DB->get_record('course', ['id' => $issuance->courseid], '*', MUST_EXIST);
-$template = $DB->get_record('local_credentium_templates_cache', ['templateid' => $issuance->templateid]);
+$coursename = $DB->get_field('course', 'fullname', ['id' => $issuance->courseid]);
+$template = $DB->get_field_select(
+    'local_credentium_templates_cache',
+    'MAX(name)',
+    'templateid = :templateid AND COALESCE(categoryid, 0) = :categoryid',
+    ['templateid' => $issuance->templateid, 'categoryid' => (int) $issuance->categoryid]
+);
+
+$details = [
+    get_string('user') => s(fullname($user)),
+    get_string('course') => $coursename === false
+        ? get_string('coursedeleted', '', $issuance->courseid)
+        : format_string($coursename, true, ['context' => $context]),
+    get_string('credentialtemplate', 'local_credentium') => s($template ?: $issuance->templateid),
+    get_string('credentialid', 'local_credentium') => s($issuance->credentialid ?? '-'),
+    get_string('status', 'local_credentium') => get_string('status_' . $issuance->status, 'local_credentium'),
+];
+if (!is_null($issuance->grade)) {
+    $gradeitem = $coursename === false ? false : grade_item::fetch_course_item($issuance->courseid);
+    $details[get_string('grade', 'local_credentium')] = $gradeitem && $gradeitem->grademax > 0
+        ? format_float($issuance->grade / $gradeitem->grademax * 100, 2) . '%'
+        : format_float($issuance->grade, 2);
+}
+if ($issuance->timeissued) {
+    $details[get_string('issuedate', 'local_credentium')] = userdate($issuance->timeissued);
+}
 
 echo $OUTPUT->header();
 
-// Display credential information.
 echo html_writer::start_div('card');
 echo html_writer::tag('h5', get_string('credentialdetails', 'local_credentium'), ['class' => 'card-header']);
 echo html_writer::start_div('card-body');
-
-// Basic information.
-echo html_writer::tag('p', html_writer::tag('strong', get_string('user') . ':') . ' ' . fullname($user));
-echo html_writer::tag('p', html_writer::tag('strong', get_string('course') . ':') . ' ' . format_string($course->fullname));
-echo html_writer::tag('p', html_writer::tag('strong', get_string('credentialtemplate', 'local_credentium') . ':') . ' ' .
-    ($template ? format_string($template->title) : $issuance->templateid));
-echo html_writer::tag('p', html_writer::tag('strong', get_string('credentialid', 'local_credentium') . ':') . ' ' .
-    $issuance->credentialid);
-echo html_writer::tag('p', html_writer::tag('strong', get_string('status', 'local_credentium') . ':') . ' ' .
-    get_string('status_' . $issuance->status, 'local_credentium'));
-
-if (!is_null($issuance->grade)) {
-    $gradeitem = \grade_item::fetch_course_item($issuance->courseid);
-    if ($gradeitem && $gradeitem->grademax > 0) {
-        $percentage = ($issuance->grade / $gradeitem->grademax) * 100;
-        $gradetext = format_float($percentage, 2) . '%';
-    } else {
-        $gradetext = format_float($issuance->grade, 2);
-    }
-    echo html_writer::tag('p', html_writer::tag('strong', get_string('grade') . ':') . ' ' . $gradetext);
+foreach ($details as $label => $value) {
+    echo html_writer::tag('p', html_writer::tag('strong', $label . ':') . ' ' . $value);
 }
-
-echo html_writer::tag('p', html_writer::tag('strong', get_string('issuedate', 'local_credentium') . ':') . ' ' .
-    userdate($issuance->timeissued ?: $issuance->timecreated));
-
-// Try to get credential details from API if issued.
-if ($issuance->status === 'issued' && $issuance->credentialid) {
-    try {
-        $client = new \local_credentium\api\client();
-        $credential = $client->get_credential($issuance->credentialid);
-
-        if ($credential && isset($credential->public_url)) {
-            echo html_writer::tag('p', html_writer::link(
-                $credential->public_url,
-                get_string('viewcredentialexternal', 'local_credentium'),
-                ['class' => 'btn btn-primary', 'target' => '_blank']
-            ));
-        }
-    } catch (Exception $e) {
-        // The external link is a nice-to-have: render the page without it.
-        local_credentium_log('Could not fetch credential details for view', ['error' => $e->getMessage()]);
-    }
-}
-
 echo html_writer::end_div();
 echo html_writer::end_div();
 
-// Back button.
-$backurl = new moodle_url('/local/credentium/index.php');
+if ($issuance->userid == $USER->id && local_credentium_claim_enabled()) {
+    echo html_writer::tag('p', html_writer::link(
+        new moodle_url('/local/credentium/mycredentials.php'),
+        get_string('mycredentials', 'local_credentium'),
+        ['class' => 'btn btn-primary mt-3']
+    ));
+}
+$backurl = new moodle_url($mayreport ? '/local/credentium/index.php' : '/my/');
 echo html_writer::tag('p', html_writer::link($backurl, get_string('back'), ['class' => 'btn btn-secondary mt-3']));
 
 echo $OUTPUT->footer();

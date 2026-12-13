@@ -36,10 +36,11 @@ if ($categoryid) {
     $context = context_coursecat::instance($categoryid);
     require_capability('local/credentium:managecategory', $context);
     $category = $DB->get_record('course_categories', ['id' => $categoryid], '*', MUST_EXIST);
-    $heading = get_string('testconnection', 'local_credentium') . ' - ' . $category->name;
+    $categoryname = format_string($category->name, true, ['context' => $context]);
+    $heading = get_string('testconnection', 'local_credentium') . ' - ' . $categoryname;
 } else {
     $context = context_system::instance();
-    require_capability('moodle/site:config', $context);
+    require_capability('local/credentium:manage', $context);
     $heading = get_string('testconnection', 'local_credentium');
 }
 
@@ -50,18 +51,16 @@ $PAGE->set_heading($heading);
 
 echo $OUTPUT->header();
 
-// Clear any cached config values to ensure we get fresh data.
-cache_helper::purge_by_definition('core', 'config');
-
 // Get API credentials based on context.
 if ($categoryid) {
     // Get category-specific credentials.
     $config = local_credentium_get_category_config($categoryid);
-    if ($config && $config->enabled) {
+    if ($config && $config->enabled && !empty($config->apiurl) && !empty($config->apikey)) {
         $apiurl = $config->apiurl;
         $apikey = $config->apikey;
         $source = get_string('testconnection_category_prefix', 'local_credentium', $category->name);
     } else {
+        // One that uses the global credentials is not told anything about them here.
         echo $OUTPUT->notification(get_string('testconnection_category_notfound', 'local_credentium'), 'notifyproblem');
         echo $OUTPUT->footer();
         die();
@@ -97,14 +96,8 @@ echo $OUTPUT->box_end();
 try {
     echo html_writer::tag('p', get_string('testconnection_attempting', 'local_credentium'));
 
-    // Explicitly pass the fresh config values to bypass any caching.
-    $client = new \local_credentium\api\client($apiurl, $apikey);
-
-    // Clear template cache to force fresh API call.
-    global $DB;
-    $DB->delete_records('local_credentium_templates_cache');
-
-    $templates = $client->get_templates(false);
+    $client = new \local_credentium\api\client($apiurl, $apikey, $categoryid ?: null);
+    $templates = $client->get_templates(true);
     $templatecount = count($templates);
 
     echo $OUTPUT->notification(get_string('testconnection_found_templates', 'local_credentium', $templatecount), 'notifysuccess');
@@ -151,7 +144,7 @@ try {
         );
     }
 } catch (\Exception $e) {
-    echo $OUTPUT->notification(get_string('connectionfailed', 'local_credentium', $e->getMessage()), 'notifyproblem');
+    echo $OUTPUT->notification(get_string('connectionfailed', 'local_credentium', s($e->getMessage())), 'notifyproblem');
 
     $debuginfo = $e->debuginfo ?? null;
     if (!empty($debuginfo)) {

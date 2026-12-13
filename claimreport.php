@@ -120,9 +120,13 @@ $never = get_string('report_never', 'local_credentium');
 
 // API connection in use.
 $credentials = claim_config::global_credentials();
-$connectionvalue = ($credentials === null)
-    ? get_string('report_connection_missing', 'local_credentium')
-    : get_string('report_connection_ok', 'local_credentium', s($credentials->apiurl));
+if (get_config('local_credentium', 'categorymode') && claim_config::is_usable()) {
+    $connectionvalue = get_string('report_connection_categories', 'local_credentium');
+} else {
+    $connectionvalue = ($credentials === null)
+        ? get_string('report_connection_missing', 'local_credentium')
+        : get_string('report_connection_ok', 'local_credentium', s($credentials->apiurl));
+}
 $diagnostics->data[] = [get_string('connection', 'local_credentium'), $connectionvalue];
 
 // Schedule, plus the task's own last/next run times.
@@ -231,8 +235,8 @@ if ($notifyfailed > 0) {
     );
 }
 
-// Run the check on demand (site administrators only).
-if (has_capability('moodle/site:config', context_system::instance())) {
+// Run the check on demand.
+if (has_capability('local/credentium:manage', context_system::instance())) {
     $form = html_writer::start_tag('form', [
         'method' => 'post',
         'action' => (new moodle_url('/local/credentium/claimsyncnow.php'))->out(false),

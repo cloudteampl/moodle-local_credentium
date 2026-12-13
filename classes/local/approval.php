@@ -58,6 +58,9 @@ class approval {
     /** @var string Issuance status: nobody decided in time. */
     public const ISSUANCE_EXPIRED = 'approvalexpired';
 
+    /** @var string Error code of a failed issuance that Credentium may have accepted all the same. */
+    public const ERROR_UNANSWERED = 'NO_ANSWER';
+
     /**
      * @var int How long after its deadline an expired request can be restored, in seconds.
      *
@@ -121,30 +124,31 @@ class approval {
     }
 
     /**
-     * Until when an expired request can be restored in Credentium.
+     * When at the latest a request under approval should have come to an end.
      *
-     * A time in the past means that it probably cannot be any more, but that Credentium has
-     * not confirmed this yet: the next status check will.
+     * That is the last day on which it could be restored after it expired. A time in the
+     * past means that Credentium has not confirmed the end yet. The next status check
+     * normally does; it cannot once the API key belongs to another organisation.
      *
      * @param \stdClass $issuance Issuance record.
-     * @return int|null Timestamp, or null when the issuance did not expire or is settled.
+     * @return int|null Timestamp, or null when the issuance does not depend on an approval (any more).
      */
-    public static function restorable_until(\stdClass $issuance): ?int {
+    public static function open_until(\stdClass $issuance): ?int {
         global $DB;
-        if ($issuance->status !== self::ISSUANCE_EXPIRED) {
+        if (!in_array($issuance->status, [self::ISSUANCE_AWAITING, self::ISSUANCE_EXPIRED], true)) {
             return null;
         }
         $row = $DB->get_record(
             claimable::TABLE,
             ['userid' => $issuance->userid, 'credentialkey' => $issuance->credentialid],
-            'id, approvalstate, approvalexpires'
+            'id, approvalstate, approvalexpires, timecreated'
         );
         // The row disappears only once it was settled, see claimable::forget_refused(). Any
         // state but "closed" counts as open: apply() may have been stopped half-way.
         if (!$row || $row->approvalstate === self::CLOSED) {
-            return null;
+            return $issuance->status === self::ISSUANCE_AWAITING ? (int) $issuance->timemodified + self::RESTORE_WINDOW : null;
         }
-        return (int) $row->approvalexpires + self::RESTORE_WINDOW;
+        return (int) ($row->approvalexpires ?: $row->timecreated) + self::RESTORE_WINDOW;
     }
 
     /**
@@ -158,15 +162,13 @@ class approval {
      */
     public static function may_resend(\stdClass $issuance): bool {
         global $DB;
-        if (in_array($issuance->status, ['issued', self::ISSUANCE_AWAITING], true) || self::restorable_until($issuance) !== null) {
+        if ($issuance->status === 'issued' || self::open_until($issuance) > time()) {
             return false;
         }
         $others = $DB->get_records_select(
             'local_credentium_issuances',
             'userid = :userid AND courseid = :courseid AND id <> :id',
-            ['userid' => $issuance->userid, 'courseid' => $issuance->courseid, 'id' => $issuance->id],
-            '',
-            'id, userid, credentialid, status'
+            ['userid' => $issuance->userid, 'courseid' => $issuance->courseid, 'id' => $issuance->id]
         );
         foreach ($others as $other) {
             if (self::blocks_new_request($other)) {
@@ -174,6 +176,39 @@ class approval {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether sending this issuance again could give the learner a second credential.
+     *
+     * True when nobody knows what became of the last request. Only a person who has looked
+     * in Credentium can decide then.
+     *
+     * @param \stdClass $issuance Issuance record.
+     * @return bool
+     */
+    public static function resend_is_risky(\stdClass $issuance): bool {
+        return self::is_unanswered($issuance) || self::open_until($issuance) !== null;
+    }
+
+    /**
+     * Give up on a request that Credentium no longer reports on.
+     *
+     * @param \stdClass $issuance Issuance record.
+     * @return void
+     */
+    public static function close(\stdClass $issuance): void {
+        global $DB;
+        if (self::open_until($issuance) === null) {
+            return;
+        }
+        $DB->set_field(
+            claimable::TABLE,
+            'approvalstate',
+            self::CLOSED,
+            ['userid' => $issuance->userid, 'credentialkey' => $issuance->credentialid]
+        );
+        claimable::purge_cache((int) $issuance->userid);
     }
 
     /**
@@ -186,19 +221,31 @@ class approval {
      */
     public static function blocks_new_request(\stdClass $issuance): bool {
         if ($issuance->status === self::ISSUANCE_EXPIRED) {
-            return self::restorable_until($issuance) !== null;
+            return self::open_until($issuance) !== null;
         }
-        return $issuance->status !== 'failed';
+        return $issuance->status !== 'failed' || self::is_unanswered($issuance);
     }
 
     /**
      * Whether the issue task may submit this issuance as it stands.
      *
+     * Not a failed one: a task left over from before must not retry it by itself.
+     *
      * @param \stdClass $issuance Issuance record.
      * @return bool
      */
     public static function may_submit(\stdClass $issuance): bool {
-        return in_array($issuance->status, ['pending', 'retrying', 'failed'], true);
+        return in_array($issuance->status, ['pending', 'retrying'], true);
+    }
+
+    /**
+     * Whether the last request was sent without learning if Credentium accepted it.
+     *
+     * @param \stdClass $issuance Issuance record.
+     * @return bool
+     */
+    private static function is_unanswered(\stdClass $issuance): bool {
+        return $issuance->status === 'failed' && $issuance->errorcode === self::ERROR_UNANSWERED;
     }
 
     /**
