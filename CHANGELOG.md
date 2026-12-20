@@ -5,6 +5,23 @@ All notable changes to the Credentium® Integration plugin will be documented in
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.0] - 2026-12-20
+
+### Added
+- **The plugin is now translated into 22 more languages.** Bulgarian, Croatian,
+  Czech, Danish, Dutch, Estonian, Finnish, French, German, Greek, Hungarian,
+  Irish, Italian, Latvian, Lithuanian, Maltese, Portuguese, Romanian, Slovak,
+  Slovenian, Spanish and Swedish join English and Polish. Each pack has every
+  string of the English one, was reviewed by a native speaker and uses the same
+  terms as the Credentium® product. Moodle picks the pack from the user's
+  language, so nothing needs to be configured.
+
+### Fixed
+- The "no API credentials" message and the schedule texts now give the real
+  menu paths: the plugin page is named *Credentium® Integration* (English) and
+  the scheduled tasks are under *Server > Tasks > Scheduled tasks* (English and
+  Polish gave a shorter path before).
+
 ## [3.3.0] - 2026-12-13
 
 ### Added

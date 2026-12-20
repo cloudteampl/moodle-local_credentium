@@ -43,6 +43,12 @@ final class lang_test extends \advanced_testcase {
     /** @var string[] Languages the plugin ships. English is the reference. */
     private const LANGS = ['en', 'pl'];
 
+    /** @var string[] The 22 further EU UI languages of the Credentium product. */
+    private const EU_LANGS = [
+        'bg', 'cs', 'da', 'de', 'el', 'es', 'et', 'fi', 'fr', 'ga', 'hr',
+        'hu', 'it', 'lt', 'lv', 'mt', 'nl', 'pt', 'ro', 'sk', 'sl', 'sv',
+    ];
+
     /**
      * Keys whose translation may legitimately be identical to the English source,
      * because the term is the same word in both languages.
@@ -172,6 +178,64 @@ final class lang_test extends \advanced_testcase {
                     $actual[0],
                     "Placeholder mismatch for '{$key}' in '{$lang}'."
                 );
+            }
+        }
+    }
+
+    /**
+     * Every EU language pack exists, parses and defines exactly the English keys.
+     */
+    public function test_eu_language_packs_define_exactly_the_english_keys(): void {
+        $reference = $this->load_strings('en');
+
+        foreach (self::EU_LANGS as $lang) {
+            $translated = $this->load_strings($lang);
+
+            $missing = array_diff(array_keys($reference), array_keys($translated));
+            $this->assertSame(
+                [],
+                array_values($missing),
+                "Strings missing from the '{$lang}' language pack: " . implode(', ', $missing)
+            );
+
+            $orphaned = array_diff(array_keys($translated), array_keys($reference));
+            $this->assertSame(
+                [],
+                array_values($orphaned),
+                "Strings in '{$lang}' with no English counterpart: " . implode(', ', $orphaned)
+            );
+        }
+    }
+
+    /**
+     * Every EU language pack keeps the English placeholders and HTML tag names of each string.
+     */
+    public function test_eu_language_packs_keep_placeholders_and_markup(): void {
+        $reference = $this->load_strings('en');
+
+        foreach (self::EU_LANGS as $lang) {
+            $translated = $this->load_strings($lang);
+
+            foreach ($reference as $key => $value) {
+                if (!isset($translated[$key])) {
+                    continue; // Reported by test_eu_language_packs_define_exactly_the_english_keys().
+                }
+
+                foreach (['/\{\$a(->\w+)?\}/', '/<\/?([a-z][a-z0-9]*)\b/i'] as $pattern) {
+                    preg_match_all($pattern, $value, $expected);
+                    preg_match_all($pattern, $translated[$key], $actual);
+
+                    $exp = array_map('strtolower', $expected[0]);
+                    $act = array_map('strtolower', $actual[0]);
+                    sort($exp);
+                    sort($act);
+
+                    $this->assertSame(
+                        $exp,
+                        $act,
+                        "Placeholder or markup mismatch for '{$key}' in '{$lang}'."
+                    );
+                }
             }
         }
     }
