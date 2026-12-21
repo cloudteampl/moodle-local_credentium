@@ -25,7 +25,7 @@
 defined('MOODLE_INTERNAL') || die();
 
 $plugin->component = 'local_credentium';
-$plugin->version = 2026122001;
+$plugin->version = 2026122100;
 $plugin->requires = 2024100700; // Moodle 4.5.0 (the claim banner + user-menu hooks need the Hooks API).
 $plugin->maturity = MATURITY_STABLE;
 $plugin->release = '3.4.0';
